@@ -45,6 +45,9 @@ FetchContent_Declare(
     URL https://github.com/nvidia-isaac/cuNLS/archive/refs/tags/${CUNLS_VERSION}.tar.gz
     URL_HASH SHA256=23b2917ae3903e6a688edb1652e40202d314527cd7fa9db68c762f0429375f77
     PATCH_COMMAND sed -i "s/cmake_minimum_required(VERSION 3.24)/cmake_minimum_required(VERSION 3.22)/" CMakeLists.txt
+    # Stream-ordered per-solve allocations (patches/cunls-0001-*): idempotent like the sed above.
+    COMMAND sh -c "patch -p1 --forward --batch -s -i \"$1\" || patch -p1 -R --dry-run --batch -s -i \"$1\"" sh
+            ${CMAKE_CURRENT_LIST_DIR}/patches/cunls-0001-stream-ordered-allocations.patch
 )
 FetchContent_MakeAvailable(cunls)
 

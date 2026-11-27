@@ -1,0 +1,235 @@
+diff -ruN cunls-a/cunls/common/device_vector.h cunls-b/cunls/common/device_vector.h
+--- a/cunls/common/device_vector.h
++++ b/cunls/common/device_vector.h
+@@ -16,6 +16,9 @@
+  */
+ 
+ #pragma once
++// skygauge patch: device memory is stream-ordered on the legacy default stream. It is ordered after all prior
++// work on blocking streams (as cudaFree was), without device-wide synchronization, so a free never waits for
++// unrelated non-blocking streams (cuVSLAM SLAM loop closure).
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -52,7 +55,7 @@
+   explicit DeviceVector(size_t num_elements)
+       : data_(nullptr), size_(num_elements), capacity_(num_elements) {
+     if (num_elements > 0) {
+-      THROW_ON_CUDA_ERROR(cudaMalloc(&data_, num_elements * sizeof(T)));
++      THROW_ON_CUDA_ERROR(cudaMallocAsync(&data_, num_elements * sizeof(T), cudaStreamLegacy));
+     }
+   }
+ 
+@@ -67,7 +70,7 @@
+   DeviceVector(const T &fill_value, size_t num_elements)
+       : data_(nullptr), size_(num_elements), capacity_(num_elements) {
+     if (num_elements > 0) {
+-      THROW_ON_CUDA_ERROR(cudaMalloc(&data_, num_elements * sizeof(T)));
++      THROW_ON_CUDA_ERROR(cudaMallocAsync(&data_, num_elements * sizeof(T), cudaStreamLegacy));
+       std::vector<T> host_data(num_elements, fill_value);
+       THROW_ON_CUDA_ERROR(cudaMemcpy(data_, host_data.data(),
+                                      num_elements * sizeof(T),
+@@ -78,7 +81,7 @@
+   DeviceVector(const T &fill_value, size_t num_elements, cudaStream_t stream)
+       : data_(nullptr), size_(num_elements), capacity_(num_elements) {
+     if (num_elements > 0) {
+-      THROW_ON_CUDA_ERROR(cudaMalloc(&data_, num_elements * sizeof(T)));
++      THROW_ON_CUDA_ERROR(cudaMallocAsync(&data_, num_elements * sizeof(T), cudaStreamLegacy));
+       T *pinned = nullptr;
+       THROW_ON_CUDA_ERROR(cudaMallocHost(&pinned, num_elements * sizeof(T)));
+       std::fill(pinned, pinned + num_elements, fill_value);
+@@ -103,7 +106,7 @@
+       : data_(nullptr), size_(host_vector.size()),
+         capacity_(host_vector.size()) {
+     if (size_ > 0) {
+-      THROW_ON_CUDA_ERROR(cudaMalloc(&data_, size_ * sizeof(T)));
++      THROW_ON_CUDA_ERROR(cudaMallocAsync(&data_, size_ * sizeof(T), cudaStreamLegacy));
+       THROW_ON_CUDA_ERROR(cudaMemcpy(data_, host_vector.data(),
+                                      size_ * sizeof(T),
+                                      cudaMemcpyHostToDevice));
+@@ -114,7 +117,7 @@
+       : data_(nullptr), size_(host_vector.size()),
+         capacity_(host_vector.size()) {
+     if (size_ > 0) {
+-      THROW_ON_CUDA_ERROR(cudaMalloc(&data_, size_ * sizeof(T)));
++      THROW_ON_CUDA_ERROR(cudaMallocAsync(&data_, size_ * sizeof(T), cudaStreamLegacy));
+       T *pinned = nullptr;
+       THROW_ON_CUDA_ERROR(cudaMallocHost(&pinned, size_ * sizeof(T)));
+       std::copy(host_vector.begin(), host_vector.end(), pinned);
+@@ -130,7 +133,7 @@
+    */
+   ~DeviceVector() {
+     if (data_ != nullptr) {
+-      WARN_ON_CUDA_ERROR(cudaFree(data_));
++      WARN_ON_CUDA_ERROR(cudaFreeAsync(data_, cudaStreamLegacy));
+       data_ = nullptr;
+     }
+   }
+@@ -161,7 +164,7 @@
+     if (this != &other) {
+       // Free existing memory
+       if (data_ != nullptr) {
+-        WARN_ON_CUDA_ERROR(cudaFree(data_));
++        WARN_ON_CUDA_ERROR(cudaFreeAsync(data_, cudaStreamLegacy));
+       }
+ 
+       // Transfer ownership
+@@ -309,7 +312,7 @@
+     // Need to allocate new memory
+     T *new_data = nullptr;
+     if (new_size > 0) {
+-      THROW_ON_CUDA_ERROR(cudaMalloc(&new_data, new_size * sizeof(T)));
++      THROW_ON_CUDA_ERROR(cudaMallocAsync(&new_data, new_size * sizeof(T), cudaStreamLegacy));
+     }
+ 
+     // Copy existing data if requested
+@@ -320,7 +323,7 @@
+ 
+     // Free old memory
+     if (data_ != nullptr) {
+-      WARN_ON_CUDA_ERROR(cudaFree(data_));
++      WARN_ON_CUDA_ERROR(cudaFreeAsync(data_, cudaStreamLegacy));
+     }
+ 
+     data_ = new_data;
+@@ -342,7 +345,7 @@
+     }
+ 
+     T *new_data = nullptr;
+-    THROW_ON_CUDA_ERROR(cudaMalloc(&new_data, new_capacity * sizeof(T)));
++    THROW_ON_CUDA_ERROR(cudaMallocAsync(&new_data, new_capacity * sizeof(T), cudaStreamLegacy));
+ 
+     // Copy existing data
+     if (data_ != nullptr && size_ > 0) {
+@@ -352,7 +355,7 @@
+ 
+     // Free old memory
+     if (data_ != nullptr) {
+-      WARN_ON_CUDA_ERROR(cudaFree(data_));
++      WARN_ON_CUDA_ERROR(cudaFreeAsync(data_, cudaStreamLegacy));
+     }
+ 
+     data_ = new_data;
+@@ -375,7 +378,7 @@
+     if (size_ == 0) {
+       // Free all memory
+       if (data_ != nullptr) {
+-        WARN_ON_CUDA_ERROR(cudaFree(data_));
++        WARN_ON_CUDA_ERROR(cudaFreeAsync(data_, cudaStreamLegacy));
+         data_ = nullptr;
+       }
+       capacity_ = 0;
+@@ -384,14 +387,14 @@
+ 
+     // Allocate new smaller buffer
+     T *new_data = nullptr;
+-    THROW_ON_CUDA_ERROR(cudaMalloc(&new_data, size_ * sizeof(T)));
++    THROW_ON_CUDA_ERROR(cudaMallocAsync(&new_data, size_ * sizeof(T), cudaStreamLegacy));
+ 
+     // Copy data
+     THROW_ON_CUDA_ERROR(cudaMemcpy(new_data, data_, size_ * sizeof(T),
+                                    cudaMemcpyDeviceToDevice));
+ 
+     // Free old memory
+-    WARN_ON_CUDA_ERROR(cudaFree(data_));
++    WARN_ON_CUDA_ERROR(cudaFreeAsync(data_, cudaStreamLegacy));
+ 
+     data_ = new_data;
+     capacity_ = size_;
+diff -ruN cunls-a/cunls/common/stream_ordered_vector.cuh cunls-b/cunls/common/stream_ordered_vector.cuh
+--- a/cunls/common/stream_ordered_vector.cuh
++++ b/cunls/common/stream_ordered_vector.cuh
+@@ -0,0 +1,35 @@
++/*
++ * skygauge patch: per-solve temporaries without device-wide synchronization.
++ * Thrust's default device allocator frees with cudaFree, which waits for every stream on the device (cuVSLAM SLAM
++ * loop closure included). These vectors allocate and free on the legacy default stream instead: ordered after all
++ * prior work on blocking streams, as cudaFree was, but not after non-blocking streams.
++ */
++#pragma once
++
++#include <cuda_runtime.h>
++#include <thrust/device_ptr.h>
++#include <thrust/device_vector.h>
++#include <thrust/mr/allocator.h>
++#include <thrust/mr/memory_resource.h>
++
++#include <new>
++
++namespace cunls {
++
++class LegacyStreamResource final : public thrust::mr::memory_resource<thrust::device_ptr<void>> {
++ public:  // thrust::mr::allocator calls these directly on the final type
++  thrust::device_ptr<void> do_allocate(std::size_t bytes, std::size_t) override {
++    void *ptr = nullptr;
++    if (cudaMallocAsync(&ptr, bytes, cudaStreamLegacy) != cudaSuccess) throw std::bad_alloc();
++    return thrust::device_ptr<void>(ptr);
++  }
++  void do_deallocate(thrust::device_ptr<void> ptr, std::size_t, std::size_t) override {
++    cudaFreeAsync(ptr.get(), cudaStreamLegacy);
++  }
++};
++
++template <typename T>
++using stream_ordered_device_vector =
++    thrust::device_vector<T, thrust::mr::stateless_resource_allocator<T, LegacyStreamResource>>;
++
++}  // namespace cunls
+diff -ruN cunls-a/cunls/minimizer/jacobian_ops.cu cunls-b/cunls/minimizer/jacobian_ops.cu
+--- a/cunls/minimizer/jacobian_ops.cu
++++ b/cunls/minimizer/jacobian_ops.cu
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <thrust/device_ptr.h>
++#include "cunls/common/stream_ordered_vector.cuh"
+ #include <thrust/device_vector.h>
+ #include <thrust/fill.h>
+ #include <thrust/iterator/constant_iterator.h>
+@@ -243,7 +244,7 @@
+  */
+ void CreateStateColIdMapping(cudaStream_t stream, int offset,
+                              const StateBatch *state_batch,
+-                             thrust::device_vector<int> &col_ids) {
++                             stream_ordered_device_vector<int> &col_ids) {
+   const int *cparam_ids = state_batch->ConstStateIds();
+   size_t num_const_params = state_batch->NumConstStateBlocks();
+   size_t tangent_dim = state_batch->TangentSize();
+@@ -342,7 +343,7 @@
+ 
+   // Buffer to store the mapping between param pointers and
+   // column ids
+-  thrust::device_vector<int> pbatch_cols;
++  stream_ordered_device_vector<int> pbatch_cols;
+   int last_col_id = 0;
+   for (auto pbatch : state_batches) {
+     // Create a mapping. Account for the number of already processed
+diff -ruN cunls-a/cunls/state/state_batch_ops.cu cunls-b/cunls/state/state_batch_ops.cu
+--- a/cunls/state/state_batch_ops.cu
++++ b/cunls/state/state_batch_ops.cu
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <thrust/device_ptr.h>
++#include "cunls/common/stream_ordered_vector.cuh"
+ #include <thrust/device_vector.h>
+ #include <thrust/fill.h>
+ #include <thrust/scatter.h>
+@@ -79,7 +80,7 @@
+ void fill_binary_pattern(cudaStream_t stream, size_t tangent_dim,
+                          const int *const_state_block_ids,
+                          size_t num_const_state_blocks,
+-                         thrust::device_vector<bool> &binary_pattern) {
++                         stream_ordered_device_vector<bool> &binary_pattern) {
+   auto stream_policy = thrust::cuda::par_nosync.on(stream);
+   // Fill pattern with trues
+   thrust::fill(stream_policy, binary_pattern.begin(), binary_pattern.end(),
+@@ -156,7 +157,7 @@
+ /** @copydoc StateBatchOps::InitMapping */
+ void StateBatchOps::InitMapping(
+     cudaStream_t stream, const std::vector<StateBatch *> &state_batches) {
+-  thrust::device_vector<bool> temp_buffer;
++  stream_ordered_device_vector<bool> temp_buffer;
+   map_.resize(state_updates_.size());
+   thrust::device_ptr<int> map_ptr(map_.data());
+   auto map_it = map_ptr;
