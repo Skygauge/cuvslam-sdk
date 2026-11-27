@@ -17,6 +17,8 @@
 
 #include "pipelines/imu_fusion_context.h"
 
+#include <chrono>
+
 #include "common/include_eigen.h"
 #include "common/vector_2t.h"
 #include "epipolar/camera_selection.h"
@@ -127,6 +129,7 @@ void ImuFusionContext::register_gravity_callback() {
 }
 
 void ImuFusionContext::reset() {
+  gravity_generation_++;  // a running gravity estimation belongs to the discarded state
   imu_storage_.clear();
   sm_.reset();
   is_first_run_ = true;
@@ -354,15 +357,51 @@ void ImuFusionContext::snap_to_keyframe_pose(const sba_imu::Pose& last_kf_pose) 
 }
 
 bool ImuFusionContext::gravity_estimation_callback(size_t num_kfs) {
-  TRACE_EVENT ev = profiler_domain_.trace_event("gravity_estimation_callback");
-  auto recent_map = map_.get_recent_submap(map_.capacity());
+  if (gravity_job_.valid()) {
+    if (gravity_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      return false;
+    }
+    GravityJob job = gravity_job_.get();
+    if (!job.ok || job.generation != gravity_generation_) {
+      return false;  // the next call starts a new estimation
+    }
+    TRACE_EVENT ev = profiler_domain_.trace_event("gravity_estimation_apply");
+    const Isometry3T& rig_from_imu = calib_.rig_from_imu();
+    for (size_t i = 0; i < job.keyframes.size(); i++) {
+      const auto& [kf, preint] = job.keyframes[i];
+      const sba_imu::Pose& pose = job.poses[i];
+      kf->set_state({rig_from_imu * pose.w_from_imu.inverse(), pose.velocity, pose.acc_bias, pose.gyro_bias});
+      if (preint) {
+        *preint = pose.preintegration;
+      }
+    }
+    for (const auto& [landmark, position] : job.landmarks) {
+      landmark->set_pose(position);
+    }
+    // Live state: biases from the refined last keyframe; velocity propagated from that keyframe to the current
+    // frame with the refined biases (frames were tracked while the worker ran).
+    sba_imu::Pose live = job.poses.back();
+    if (prev_pose_ts_ns_ > job.last_kf_time_ns) {
+      sba_imu::IMUPreintegration preint(calib_, imu_storage_, live.gyro_bias, live.acc_bias, job.last_kf_time_ns,
+                                        prev_pose_ts_ns_);
+      sba_imu::Pose predicted;
+      if (job.poses.back().predict_pose(job.gravity, preint, predicted)) {
+        live.velocity = predicted.velocity;
+      }
+    }
+    snap_to_keyframe_pose(live);
+    map_.set_gravity(job.gravity);
+    TraceMessage("IMU gravity initialized on a worker: %zu keyframes, applied %.0f ms after the last of them\n",
+                 job.keyframes.size(), (prev_pose_ts_ns_ - job.last_kf_time_ns) * 1e-6);
+    return true;
+  }
 
+  auto recent_map = map_.get_recent_submap(map_.capacity());
   if (recent_map.consecutive_keyframes.size() < num_kfs) {
     return false;
   }
 
   const Isometry3T& rig_from_imu = calib_.rig_from_imu();
-  Matrix3T Rgravity = Matrix3T::Identity();
   std::vector<sba_imu::Pose> gravity_cache;
   for (const auto& kf : recent_map.consecutive_keyframes) {
     State s = kf.keyframe->get_state();
@@ -382,6 +421,19 @@ bool ImuFusionContext::gravity_estimation_callback(size_t num_kfs) {
     observations_per_kf.push_back(std::move(kf_obs));
   }
 
+  gravity_job_ = std::async(std::launch::async, &ImuFusionContext::estimate_gravity, this, std::move(recent_map),
+                            std::move(gravity_cache), std::move(observations_per_kf), gravity_generation_);
+  return false;
+}
+
+ImuFusionContext::GravityJob ImuFusionContext::estimate_gravity(
+    map::UnifiedMap::SubMap recent_map, std::vector<sba_imu::Pose> gravity_cache,
+    std::vector<std::vector<camera::Observation>> observations_per_kf, uint64_t generation) {
+  TRACE_EVENT ev = profiler_domain_.trace_event("gravity_estimation");
+  GravityJob job;
+  job.generation = generation;
+  job.last_kf_time_ns = recent_map.consecutive_keyframes.back().keyframe->time_ns();
+
   // optimize_inertial already does the staged init: SolveGyroBias (gyro-bias first), then
   // LinearAlignment (joint velocities + gravity + acc_bias via a linear system), then
   // RefineGravity (tangent-space gravity + acc_bias refinement), then LM polish. The
@@ -389,43 +441,31 @@ bool ImuFusionContext::gravity_estimation_callback(size_t num_kfs) {
   // rotation-from-IMU + epipolar-translation refinement, but that refinement consistently
   // regresses the multisensor path (verified empirically on EUROC V2_03), so we stay on
   // optimize_inertial here.
+  Matrix3T Rgravity = Matrix3T::Identity();
   if (!optimizer_.optimize_inertial(gravity_cache, calib_, Rgravity, 1e-3)) {
-    return false;
+    return job;
   }
-
-  TRACE_EVENT ev1 = profiler_domain_.trace_event("update map");
-  const Vector3T gravity_for_sba = Rgravity * optimizer_.get_default_gravity();
+  job.gravity = Rgravity * optimizer_.get_default_gravity();
 
   if (enable_imu_sba_init_) {
-    run_imu_sba_init(recent_map, gravity_for_sba, gravity_cache, observations_per_kf);
+    run_imu_sba_init(recent_map, job.gravity, gravity_cache, observations_per_kf, job.landmarks);
   }
 
-  // Write back per-keyframe biases / velocities / preintegrations from the refined cache.
-  int id = 0;
-  for (const auto& kf : recent_map.consecutive_keyframes) {
-    const sba_imu::Pose& pose = gravity_cache[id];
-    kf.keyframe->set_gyro_bias(pose.gyro_bias);
-    kf.keyframe->set_acc_bias(pose.acc_bias);
-    kf.keyframe->set_velocity(pose.velocity);
-    kf.keyframe->set_pose((pose.w_from_imu * rig_from_imu.inverse()).inverse());
-    if (kf.preintegration) {
-      kf.preintegration->SetNewBias(pose.gyro_bias, pose.acc_bias);
-      kf.preintegration->Reintegrate(calib_);
-    }
-    id++;
+  // Per-keyframe biases / velocities / preintegrations from the refined cache (applied on the tracking thread).
+  for (auto& pose : gravity_cache) {
+    pose.preintegration.SetNewBias(pose.gyro_bias, pose.acc_bias);
+    pose.preintegration.Reintegrate(calib_);
   }
-
-  // Snap live tracking state to the last keyframe pose (closest temporal match for the next
-  // tracking frame).
-  snap_to_keyframe_pose(gravity_cache.back());
-
-  map_.set_gravity(gravity_for_sba);
-  return true;
+  job.keyframes = std::move(recent_map.consecutive_keyframes);
+  job.poses = std::move(gravity_cache);
+  job.ok = true;
+  return job;
 }
 
 void ImuFusionContext::run_imu_sba_init(const map::UnifiedMap::SubMap& recent_map, const Vector3T& gravity,
                                         std::vector<sba_imu::Pose>& gravity_cache,
-                                        const std::vector<std::vector<camera::Observation>>& observations_per_kf) {
+                                        const std::vector<std::vector<camera::Observation>>& observations_per_kf,
+                                        std::vector<std::pair<map::LandmarkPtr, Vector3T>>& landmark_updates) {
   const size_t n = recent_map.consecutive_keyframes.size();
   if (gravity_cache.size() != n || observations_per_kf.size() != n) {
     return;
@@ -574,17 +614,10 @@ void ImuFusionContext::run_imu_sba_init(const map::UnifiedMap::SubMap& recent_ma
   }
 
   for (size_t i = 0; i < n; i++) {
-    const auto& pose = problem.rig_poses[i];
-    gravity_cache[i] = pose;
-
-    const auto& [kf, preint] = recent_map.consecutive_keyframes[i];
-    kf->set_state({calib_.rig_from_imu() * pose.w_from_imu.inverse(), pose.velocity, pose.acc_bias, pose.gyro_bias});
-    if (preint) {
-      *preint = pose.preintegration;
-    }
+    gravity_cache[i] = problem.rig_poses[i];  // keyframe states are written by the caller's apply step
   }
   for (auto& [l, pid] : landmark_point_ids) {
-    l->set_pose(problem.points[pid]);
+    landmark_updates.emplace_back(l, problem.points[pid]);
   }
 }
 

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <future>
 #include <optional>
 #include <vector>
 
@@ -124,10 +125,27 @@ private:
   // IMU-refined poses and refines (poses, points, biases, velocities) jointly with cuNLS-CPU.
   void run_imu_sba_init(const map::UnifiedMap::SubMap& recent_map, const Vector3T& gravity,
                         std::vector<sba_imu::Pose>& gravity_cache,
-                        const std::vector<std::vector<camera::Observation>>& observations_per_kf);
+                        const std::vector<std::vector<camera::Observation>>& observations_per_kf,
+                        std::vector<std::pair<map::LandmarkPtr, Vector3T>>& landmark_updates);
 
-  // Body of the gravity-estimation callback registered with imu_sm_.
+  // Body of the gravity-estimation callback registered with imu_sm_. Launches the estimation on a worker thread
+  // and applies its result on a later call (the state machine re-invokes the callback every frame while
+  // initialization is pending), so the ~0.4 s CPU solve never blocks Track().
   bool gravity_estimation_callback(size_t num_kfs);
+
+  // Gravity estimation result, computed on the worker from a snapshot of the recent keyframes. Nothing in the map is
+  // written by the worker: keyframe states/preintegrations and landmark poses are applied on the tracking thread.
+  struct GravityJob {
+    bool ok = false;
+    uint64_t generation = 0;
+    int64_t last_kf_time_ns = 0;
+    Vector3T gravity = Vector3T::Zero();
+    std::vector<map::UnifiedMap::KeyframeWithPreint> keyframes;
+    std::vector<sba_imu::Pose> poses;  // refined poses; preintegrations re-integrated with the refined biases
+    std::vector<std::pair<map::LandmarkPtr, Vector3T>> landmarks;
+  };
+  GravityJob estimate_gravity(map::UnifiedMap::SubMap recent_map, std::vector<sba_imu::Pose> gravity_cache,
+                              std::vector<std::vector<camera::Observation>> observations_per_kf, uint64_t generation);
 
   // Convenience: snapshot bias/velocity from the most recent keyframe state to all live poses and
   // re-integrate their preintegrations. Mirrors the post-gravity-init bookkeeping.
@@ -152,6 +170,9 @@ private:
   sba_imu::Pose curr_pose_;        // working pose for the current frame
   sba_imu::Pose last_valid_pose_;  // last rig pose with valid inertial PnP — fallback for keyframes
   sba_imu::Pose integ_kf_;         // pose anchored at the latest keyframe for IMU-only integration
+
+  uint64_t gravity_generation_ = 0;     // bumped by reset(): a pending job's result is then discarded
+  std::future<GravityJob> gravity_job_;  // last member: its destructor waits for a running job (which uses `this`)
 
   sba_imu::IMUPreintegration last_kf_preint_;     // preint accumulated since the last committed keyframe
   sba_imu::IMUPreintegration last_frame_preint_;  // preint accumulated since the last frame
