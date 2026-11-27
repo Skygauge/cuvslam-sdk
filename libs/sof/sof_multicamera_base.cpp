@@ -19,6 +19,18 @@
 
 namespace cuvslam::sof {
 
+namespace {
+// skygauge patch: wait for all work on blocking streams (every odometry stream; the legacy default stream is ordered
+// after them) instead of the whole device, so odometry never waits for non-blocking SLAM streams.
+void SynchronizeBlockingStreams() {
+  cudaEvent_t done;
+  cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
+  cudaEventRecord(done, cudaStreamLegacy);
+  cudaEventSynchronize(done);
+  cudaEventDestroy(done);
+}
+}  // namespace
+
 MultiSOFBase::MultiSOFBase(const camera::Rig& rig, const camera::FrustumIntersectionGraph& fid,
                            const Settings& sof_settings, const odom::KeyFrameSettings& keyframe_settings)
     : rig_(rig), fid_(fid), box_prefilter_(sof_settings.box3_prefilter), kf_selector_(keyframe_settings) {}
@@ -81,7 +93,7 @@ bool MultiSOFBase::trackNextFrame(const Sources& curr_sources, Images& curr_imag
   // Ensure all mono-stream GPU work (pyramid builds, LK tracking) is complete
   // before reading results. Required for cross-stream memory visibility on
   // architectures like Blackwell (sm_121).
-  cudaDeviceSynchronize();
+  SynchronizeBlockingStreams();
 
   MulticamTracksVector primary_tracks;
   for (auto& sof : mono_sof_) {
@@ -102,7 +114,7 @@ bool MultiSOFBase::trackNextFrame(const Sources& curr_sources, Images& curr_imag
     // visible before launching stereo tracking on separate streams. Without this,
     // cross-stream memory visibility is not guaranteed on some GPU architectures
     // (e.g. Blackwell sm_121), leading to CUDA error 700 after ~200 frames.
-    cudaDeviceSynchronize();
+    SynchronizeBlockingStreams();
     StartKeyframe();
     const auto& primary_cams = fid_.primary_cameras();
     for (CameraId primary_cam_id : primary_cams) {
