@@ -116,6 +116,10 @@ private:
   const std::vector<CameraId> cameras_;
   AsyncSlamOptions options_;
   mutable std::mutex slam_mutex_;
+  // track_data_ (odometry since the last keyframe) is written by TrackResult and read by GetSlamPose, both on API
+  // threads; the background thread never touches it. Guarded separately so a keyframe does not wait for loop closure
+  // or pose-graph optimization, which hold slam_mutex_ for hundreds of ms on large maps.
+  mutable std::mutex track_data_mutex_;
   std::unique_ptr<LocalizerAndMapper> slam_;                 // should be protected by slam_mutex_
   Tail tail_;                                                // thread-safe
   std::unique_ptr<ILoopClosureSolver> loop_closure_solver_;  // should be accessed from slam thread only

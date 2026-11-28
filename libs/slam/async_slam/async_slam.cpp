@@ -132,12 +132,16 @@ void AsyncSlam::TrackResult(FrameId frameId, int64_t timestamp_ns, const odom::I
 
   // first frame
   if (is_first_frame_) {
+    std::lock_guard track_guard(track_data_mutex_);
     VO_ResetFrameData(frameId, timestamp_ns, track_data_);
     tail_.Clear();
     is_first_frame_ = false;
   }
 
-  VO_IncrementFrameData(frameId, timestamp_ns, delta, track_data_);
+  {
+    std::lock_guard track_guard(track_data_mutex_);
+    VO_IncrementFrameData(frameId, timestamp_ns, delta, track_data_);
+  }
 
   const bool has_images = std::any_of(images.begin(), images.end(), [](const auto& image) { return image != nullptr; });
   if (is_keyframe && has_images) {
@@ -145,7 +149,10 @@ void AsyncSlam::TrackResult(FrameId frameId, int64_t timestamp_ns, const odom::I
     const Isometry3T current_pose = GetSlamPose();
 
     vo_keyframe->vo_pose_at_this_frame = current_pose;
-    vo_keyframe->track_data = track_data_;
+    {
+      std::lock_guard track_guard(track_data_mutex_);
+      vo_keyframe->track_data = track_data_;
+    }
     vo_keyframe->frame_data.frame_id = frameId;
     vo_keyframe->frame_data.timestamp_ns = timestamp_ns;
     vo_keyframe->frame_data.frame_information = FrameInformationString(images);
@@ -194,9 +201,11 @@ void AsyncSlam::TrackResult(FrameId frameId, int64_t timestamp_ns, const odom::I
     if (tail_.UpdateTimeByOdometry(timestamp_ns, current_pose)) {
       input_queue_.Push(vo_keyframe);
     }
+    std::lock_guard track_guard(track_data_mutex_);
     VO_ResetFrameData(frameId, timestamp_ns, track_data_);
   }
   if (options_.pose_for_frame_required) {
+    std::lock_guard track_guard(track_data_mutex_);
     trajectory_[frameId] = track_data_;
   }
 
@@ -211,13 +220,18 @@ void AsyncSlam::TrackResult(FrameId frameId, int64_t timestamp_ns, const odom::I
 }
 
 Isometry3T AsyncSlam::GetSlamPose() const {
-  std::lock_guard slam_guard(slam_mutex_);
+  // tail_ has its own guard; slam_mutex_ is not needed and would make the caller wait for loop closure.
   const auto may_be_tip = tail_.GetTip();
   if (!may_be_tip) {
     return Isometry3T::Identity();
   }
   const Isometry3T& tail_tip = may_be_tip->second;
-  Isometry3T slam_pose = tail_tip * track_data_.from_keyframe;
+  Isometry3T from_keyframe;
+  {
+    std::lock_guard track_guard(track_data_mutex_);
+    from_keyframe = track_data_.from_keyframe;
+  }
+  Isometry3T slam_pose = tail_tip * from_keyframe;
 
   if (options_.planar_constraints) {
     slam_pose.translation().y() = 0;
