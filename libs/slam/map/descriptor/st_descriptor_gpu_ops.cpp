@@ -77,37 +77,41 @@ void STDescriptorGpuOps::CreateDescriptors(const ImageContextPtr& image, const s
   output.clear();
   output.resize(input.size());
 
-  assert(input.size() <= st_max_points);
+  // track_data_/cache_data_ hold st_max_points entries (host and device). A keyframe can bring more new tracks for one
+  // camera (four primary cameras; tracks of keyframes added without images wait for the next one), and the former
+  // assert vanished in release builds: the host loop and the device copy/kernel then ran past both buffers (CUDA
+  // illegal memory access in flight). Process the input in batches that fit.
+  for (size_t begin = 0; begin < input.size(); begin += st_max_points) {
+    const size_t num_tracks = std::min<size_t>(st_max_points, input.size() - begin);
+    for (size_t k = 0; k < num_tracks; ++k) {
+      TrackData& data = track_data_[k];
+      const Vector2T& position = input[begin + k];
 
-  size_t num_tracks = input.size();
-  for (size_t k = 0; k < num_tracks; ++k) {
-    TrackData& data = track_data_[k];
-    const Vector2T& position = input[k];
+      data.track = {position.x(), position.y()};
+      data.cache_index = -1;
+    }
 
-    data.track = {position.x(), position.y()};
-    data.cache_index = -1;
-  }
+    track_data_.copy_top_n(GPUCopyDirection::ToGPU, num_tracks, stream_.get_stream());
+    bool res = st_tracker_->build_points_cache(image->gpu_image_pyramid(), track_data_, cache_data_, num_tracks,
+                                               stream_.get_stream());
+    assert(res);
+    if (!res) {
+      TraceError("build_points_cache failed!");
+    }
+    // Workaround for blocking memcpy of pageable memory; now it will block only for a time of copy itself
+    cudaStreamSynchronize(stream_.get_stream());
+    cache_data_.copy_top_n(GPUCopyDirection::ToCPU, num_tracks, stream_.get_stream());
+    track_data_.copy_top_n(GPUCopyDirection::ToCPU, num_tracks, stream_.get_stream());
+    cudaStreamSynchronize(stream_.get_stream());
 
-  track_data_.copy_top_n(GPUCopyDirection::ToGPU, num_tracks, stream_.get_stream());
-  bool res = st_tracker_->build_points_cache(image->gpu_image_pyramid(), track_data_, cache_data_, num_tracks,
-                                             stream_.get_stream());
-  assert(res);
-  if (!res) {
-    TraceError("build_points_cache failed!");
-  }
-  // Workaround for blocking memcpy of pageable memory; now it will block only for a time of copy itself
-  cudaStreamSynchronize(stream_.get_stream());
-  cache_data_.copy_top_n(GPUCopyDirection::ToCPU, num_tracks, stream_.get_stream());
-  track_data_.copy_top_n(GPUCopyDirection::ToCPU, num_tracks, stream_.get_stream());
-  cudaStreamSynchronize(stream_.get_stream());
+    for (size_t k = 0; k < num_tracks; ++k) {
+      TrackData& data = track_data_[k];
 
-  for (size_t k = 0; k < num_tracks; ++k) {
-    TrackData& data = track_data_[k];
-
-    if (data.cache_index != -1) {
-      output[k].pull_memory = DescriptorFromCache(cache_data_[k]);
-    } else {
-      output[k] = FeatureDescriptorEmpty;
+      if (data.cache_index != -1) {
+        output[begin + k].pull_memory = DescriptorFromCache(cache_data_[k]);
+      } else {
+        output[begin + k] = FeatureDescriptorEmpty;
+      }
     }
   }
 }
