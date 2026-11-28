@@ -468,7 +468,11 @@ bool PGO::pgo_planar(PGOInput& inputs, int max_iterations) const {
 
   int32_t num_iterations = 0;
 
-  Eigen::SimplicialLDLT<Eigen::SparseMatrix<float>, Eigen::Upper, Eigen::NaturalOrdering<int>> solver;
+  // Fill-reducing ordering: loop-closure edges join far-apart poses, and natural-order LDL^T then fills in the whole
+  // band between them (factorization time grew ~N^6 on a two-lap HITL map). The pattern of HS_ is the same in every
+  // iteration (fill_sparse inserts the same blocks), so the symbolic analysis is done once.
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<float>, Eigen::Upper, Eigen::AMDOrdering<int>> solver;
+  bool pattern_analyzed = false;
 
   do {
     ++num_iterations;
@@ -480,7 +484,11 @@ bool PGO::pgo_planar(PGOInput& inputs, int max_iterations) const {
     fill_sparse(inputs, block_coords, H_, HS_);
     HS_.diagonal() += lambda * HS_.diagonal();
 
-    solver.compute(HS_);
+    if (!pattern_analyzed) {
+      solver.analyzePattern(HS_);
+      pattern_analyzed = true;
+    }
+    solver.factorize(HS_);
     step_ = solver.solve(rhs_);
 
     constraint_solve(lambda, systems, constrained_steps);
@@ -590,7 +598,11 @@ bool PGO::pgo_regular(PGOInput& inputs, int max_iterations) const {
 
   int32_t num_iterations = 0;
 
-  Eigen::SimplicialLDLT<Eigen::SparseMatrix<float>, Eigen::Upper, Eigen::NaturalOrdering<int>> solver;
+  // Fill-reducing ordering: loop-closure edges join far-apart poses, and natural-order LDL^T then fills in the whole
+  // band between them (factorization time grew ~N^6 on a two-lap HITL map). The pattern of HS_ is the same in every
+  // iteration (fill_sparse inserts the same blocks), so the symbolic analysis is done once.
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<float>, Eigen::Upper, Eigen::AMDOrdering<int>> solver;
+  bool pattern_analyzed = false;
 
   do {
     ++num_iterations;
@@ -599,7 +611,11 @@ bool PGO::pgo_regular(PGOInput& inputs, int max_iterations) const {
     fill_sparse(inputs, block_coords, H_, HS_);
     HS_.diagonal() += lambda * HS_.diagonal();
 
-    solver.compute(HS_);
+    if (!pattern_analyzed) {
+      solver.analyzePattern(HS_);
+      pattern_analyzed = true;
+    }
+    solver.factorize(HS_);
     step_ = solver.solve(rhs_);
 
     auto cost = evaluate_cost(inputs, index, variables, step_);
