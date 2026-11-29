@@ -15,6 +15,7 @@
  * of the software or derivative works thereof, you agree to be bound by this License.
  */
 
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 
@@ -30,6 +31,8 @@
 #include "math/twist.h"
 
 #include "imu/imu_sba_gpu.h"
+
+#include <cstdio>
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -526,6 +529,20 @@ void IMUBundlerGpuFixedVel::AllocateBuffers() {
   }();
   const int obs_cap = headroom ? 2 * num_observations : num_observations;
   const int pts_cap = headroom ? 2 * num_points : num_points;
+  static const bool log_reallocations = [] {
+    const char* v = std::getenv("CUVSLAM_SBA_LOG");
+    return v && v[0] == '1';
+  }();
+  if (log_reallocations && (num_observations > num_observations_allocated || num_poses > num_poses_allocated ||
+                            num_points > num_points_allocated || num_poses_opt > num_poses_opt_allocated ||
+                            num_inertials > num_inertials_allocated || num_cameras > num_cameras_allocated)) {
+    std::fprintf(stderr,
+                 "[cuvslam sba] IMUBundlerGpuFixedVel grow: obs %d/%d points %d/%d poses %d/%d poses_opt %d/%d "
+                 "inertials %d/%d (headroom %d)\n",
+                 num_observations, num_observations_allocated, num_points, num_points_allocated, num_poses,
+                 num_poses_allocated, num_poses_opt, num_poses_opt_allocated, num_inertials, num_inertials_allocated,
+                 headroom ? 1 : 0);
+  }
 
   if (num_observations > num_observations_allocated) {
     problem_point_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(obs_cap);

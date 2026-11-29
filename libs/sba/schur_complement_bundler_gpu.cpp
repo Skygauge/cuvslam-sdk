@@ -17,6 +17,10 @@
 
 #include "sba/schur_complement_bundler_gpu.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
 #include "common/log_types.h"
 #include "common/statistic.h"
 #include "cuda_modules/cuda_helper.h"
@@ -83,7 +87,43 @@ private:
   cuda::sba::GPUParameterUpdater parameter_updater_{max_points, max_poses};
 };
 
-SchurComplementBundlerGpu::SchurComplementBundlerGpu() : impl(std::make_unique<Impl>()) {}
+namespace {
+// CUVSLAM_SBA_PRESIZE="points,poses" (Skygauge experiment): build the GPU workspace for that problem size when the bundler
+// is constructed (service start-up) instead of the default 3000 points / 20 poses. A problem beyond the workspace
+// rebuilds the whole Impl on the SBA thread: ~26 cudaHostAlloc + 43 cudaMalloc + 53 cudaFree (up to 35 ms each), which
+// block the odometry thread's CUDA calls (nsys Ajax 2026-11-29: 94 ms extra on one frame at contact 1, a 178 ms pose).
+// CUVSLAM_SBA_LOG=1 prints every workspace build with its size and duration. Unset: behaviour as before.
+bool SbaLogEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("CUVSLAM_SBA_LOG");
+    return v && v[0] == '1';
+  }();
+  return enabled;
+}
+
+bool SbaPresize(int& points, int& poses) {
+  const char* v = std::getenv("CUVSLAM_SBA_PRESIZE");
+  int p = 0, q = 0;
+  if (!v || std::sscanf(v, "%d,%d", &p, &q) != 2 || p <= 0 || q <= 0) {
+    return false;
+  }
+  points = p;
+  poses = q;
+  return true;
+}
+}  // namespace
+
+SchurComplementBundlerGpu::SchurComplementBundlerGpu() {
+  int points = 0, poses = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool presized = SbaPresize(points, poses);
+  impl = presized ? std::make_unique<Impl>(points, poses) : std::make_unique<Impl>();
+  if (SbaLogEnabled()) {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[cuvslam sba] SchurComplementBundlerGpu workspace %s: points %d poses %d (%.1f ms)\n",
+                 presized ? "presized" : "default", impl->max_points, impl->max_poses, ms);
+  }
+}
 
 SchurComplementBundlerGpu::~SchurComplementBundlerGpu() = default;
 
@@ -91,7 +131,16 @@ bool SchurComplementBundlerGpu::solve(BundleAdjustmentProblem& problem) {
   const int num_points = static_cast<int>(problem.points.size());
   const int num_poses = static_cast<int>(problem.rig_from_world.size());
   if (impl->max_points < num_points || impl->max_poses < num_poses) {
+    const int old_points = impl->max_points, old_poses = impl->max_poses;
+    const auto t0 = std::chrono::steady_clock::now();
     impl = std::make_unique<Impl>(2 * num_points, 2 * num_poses);
+    if (SbaLogEnabled()) {
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::fprintf(stderr,
+                   "[cuvslam sba] SchurComplementBundlerGpu workspace rebuild: problem points %d poses %d exceeds %d/%d -> "
+                   "%d/%d (%.1f ms)\n",
+                   num_points, num_poses, old_points, old_poses, impl->max_points, impl->max_poses, ms);
+    }
   }
   return impl->solve(problem);
 }
