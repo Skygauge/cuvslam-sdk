@@ -1381,18 +1381,30 @@ __global__ void st_build_cache_kernel(Pyramid previous_image, TrackData* tracks,
 // ~5x81 floats per thread (spilled) and runs one warp per SM for 7-48 ms per launch; resident that long on a GPU shared
 // with a renderer it delays the odometry kernels of the same process (nsys, Ajax 2026-11-28).
 #define ST_WARP_TRACKS_PER_BLOCK 4
-#define ST_WARP_PIX ((PATCH_SIZE + WARP_SIZE - 1) / WARP_SIZE)
 
+// LANES = 32: warp per track (production variant). LANES = 1: one thread per track with the same code and sums
+// accumulated in the original's pixel order (check-only reference that isolates summation-order effects).
+template <int LANES>
 __device__ __forceinline__ float st_warp_sum(float v) {
+  if constexpr (LANES == WARP_SIZE) {
 #pragma unroll
-  for (int o = WARP_SIZE / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = WARP_SIZE / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  }
   return v;
 }
 
+template <int LANES>
+__device__ __forceinline__ bool st_warp_all(bool b) {
+  if constexpr (LANES == WARP_SIZE) return __all_sync(0xffffffffu, b);
+  return b;
+}
+
+template <int LANES>
 __global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyramid currentGradYPyramid,
                                                 Pyramid currentImagePyramid, PointCacheDataT* cache_data,
                                                 TrackData* track_data, int num_tracks, unsigned n_shift_only_iterations,
                                                 unsigned n_full_mapping_iterations) {
+  constexpr int ST_WARP_PIX = (PATCH_SIZE + LANES - 1) / LANES;
   const int lane = threadIdx.x;
   const int x = blockIdx.x * blockDim.y + threadIdx.y;
   if (x >= num_tracks) {
@@ -1406,7 +1418,7 @@ __global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyr
   float w_g[ST_WARP_PIX], w_x[ST_WARP_PIX], w_y[ST_WARP_PIX], w_xx[ST_WARP_PIX], w_xy[ST_WARP_PIX], w_yy[ST_WARP_PIX];
 #pragma unroll
   for (int k = 0; k < ST_WARP_PIX; ++k) {
-    const int pi = lane + WARP_SIZE * k;
+    const int pi = lane + LANES * k;
     pvalid[k] = pi < PATCH_SIZE;
     pidx[k] = pvalid[k] ? pi : 0;
     pix_x[k] = (float)(pidx[k] % PATCH_DIM);
@@ -1515,11 +1527,11 @@ __global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyr
               s_cur += cur[k]; s_gx += gx[k]; s_gy += gy[k];
             }
           }
-          const bool good_patch = __all_sync(0xffffffffu, lane_good);
+          const bool good_patch = st_warp_all<LANES>(lane_good);
           if (!good_patch) { refine_mapping_status = false; break; }
-          const float curr_patch_sum = st_warp_sum(s_cur);
-          const float gx_sum = st_warp_sum(s_gx);
-          const float gy_sum = st_warp_sum(s_gy);
+          const float curr_patch_sum = st_warp_sum<LANES>(s_cur);
+          const float gx_sum = st_warp_sum<LANES>(s_gx);
+          const float gy_sum = st_warp_sum<LANES>(s_gy);
 
           const float delta = (curr_patch_sum - prev_patch_sum) / PATCH_SIZE;
           float a_gxgx = 0.f, a_gxgy = 0.f, a_gygy = 0.f, a_rgx = 0.f, a_rgy = 0.f;
@@ -1539,11 +1551,11 @@ __global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyr
             a_rgx += weight * diff * gx_normed;
             a_rgy += weight * diff * gy_normed;
           }
-          const float w__gxgx = st_warp_sum(a_gxgx);
-          const float w__gxgy = st_warp_sum(a_gxgy);
-          const float w__gygy = st_warp_sum(a_gygy);
-          const float wr_gx = st_warp_sum(a_rgx);
-          const float wr_gy = st_warp_sum(a_rgy);
+          const float w__gxgx = st_warp_sum<LANES>(a_gxgx);
+          const float w__gxgy = st_warp_sum<LANES>(a_gxgy);
+          const float w__gygy = st_warp_sum<LANES>(a_gygy);
+          const float wr_gx = st_warp_sum<LANES>(a_rgx);
+          const float wr_gy = st_warp_sum<LANES>(a_rgy);
           {
             const float determinant = w__gxgx * w__gygy - w__gxgy * w__gxgy;
             const float2 v = {(w__gygy * wr_gx - w__gxgy * wr_gy) / determinant,
@@ -1572,7 +1584,7 @@ __global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyr
               b[15] += r * wx * gx[k]; b[16] += r * wx * gy[k]; b[17] += r * wy * gx[k]; b[18] += r * wy * gy[k];
             }
 #pragma unroll
-            for (int j = 0; j < 19; ++j) b[j] = st_warp_sum(b[j]);
+            for (int j = 0; j < 19; ++j) b[j] = st_warp_sum<LANES>(b[j]);
             const float wx_gxgx = b[0], wx_gxgy = b[1], wx_gygy = b[2];
             const float wy_gxgx = b[3], wy_gxgy = b[4], wy_gygy = b[5];
             const float wxxgxgx = b[6], wxxgxgy = b[7], wxxgygy = b[8];
@@ -1642,7 +1654,7 @@ __global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyr
           cur[k] = tex2D<float>(curr_image, _x + 0.5f, _y + 0.5f);
         }
       }
-      if (!__all_sync(0xffffffffu, lane_good)) { failed = true; break; }
+      if (!st_warp_all<LANES>(lane_good)) { failed = true; break; }
 
       if (level == 0) {
         const int start = (PATCH_DIM - NCC_DIM) / 2;
@@ -1654,9 +1666,9 @@ __global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyr
           c_s += cur[k]; p_s += prev[k];
           c_ss += cur[k] * cur[k]; p_ss += prev[k] * prev[k]; cp_s += cur[k] * prev[k];
         }
-        const float curr_sum = st_warp_sum(c_s), prev_sum = st_warp_sum(p_s);
-        const float cur_sum_squared = st_warp_sum(c_ss), prev_sum_squared = st_warp_sum(p_ss);
-        const float curr_prev_sum = st_warp_sum(cp_s);
+        const float curr_sum = st_warp_sum<LANES>(c_s), prev_sum = st_warp_sum<LANES>(p_s);
+        const float cur_sum_squared = st_warp_sum<LANES>(c_ss), prev_sum_squared = st_warp_sum<LANES>(p_ss);
+        const float curr_prev_sum = st_warp_sum<LANES>(cp_s);
         const float size = NCC_DIM * NCC_DIM;
         const float curr_mean = curr_sum / size;
         const float prev_mean = prev_sum / size;
@@ -1718,7 +1730,14 @@ static void launch_st_warp(Pyramid gx, Pyramid gy, Pyramid img, PointCacheDataT*
                            unsigned ns, unsigned nf, cudaStream_t stream) {
   const dim3 threads(WARP_SIZE, ST_WARP_TRACKS_PER_BLOCK);
   const dim3 blocks((n + ST_WARP_TRACKS_PER_BLOCK - 1) / ST_WARP_TRACKS_PER_BLOCK);
-  st_track_with_cache_warp_kernel<<<blocks, threads, 0, stream>>>(gx, gy, img, cache, td, n, ns, nf);
+  st_track_with_cache_warp_kernel<WARP_SIZE><<<blocks, threads, 0, stream>>>(gx, gy, img, cache, td, n, ns, nf);
+}
+
+static void launch_st_serial_ref(Pyramid gx, Pyramid gy, Pyramid img, PointCacheDataT* cache, TrackData* td, int n,
+                                 unsigned ns, unsigned nf, cudaStream_t stream) {
+  const dim3 threads(1, ST_WARP_TRACKS_PER_BLOCK);
+  const dim3 blocks((n + ST_WARP_TRACKS_PER_BLOCK - 1) / ST_WARP_TRACKS_PER_BLOCK);
+  st_track_with_cache_warp_kernel<1><<<blocks, threads, 0, stream>>>(gx, gy, img, cache, td, n, ns, nf);
 }
 
 cudaError_t st_track_with_cache(Pyramid currentGradXPyramid, Pyramid currentGradYPyramid, Pyramid currentImagePyramid,
@@ -1737,54 +1756,78 @@ cudaError_t st_track_with_cache(Pyramid currentGradXPyramid, Pyramid currentGrad
                    n_shift_only_iterations, n_full_mapping_iterations, stream);
     return cudaGetLastError();
   }
-  // check: both kernels on identical inputs; the original's results are kept.
-  static uint64_t calls = 0, tracks = 0, agree = 0, both = 0, track_diff_over = 0;
-  static double max_track_diff = 0, max_ncc_diff = 0, ms_orig = 0, ms_warp = 0;
+  // check: original, warp (32 lanes) and serial reference (1 lane, original summation order) on identical inputs;
+  // the original's results are kept.
+  struct Stats {
+    uint64_t agree = 0, both = 0, over = 0;
+    double max_track = 0, max_ncc = 0, ms = 0;
+  };
+  static uint64_t calls = 0, tracks = 0;
+  static double ms_orig = 0;
+  static Stats warp, serial;
   const size_t bytes = sizeof(TrackData) * size_t(num_tracks);
-  TrackData* copy = nullptr;
-  cudaMallocAsync(&copy, bytes, stream);
-  cudaMemcpyAsync(copy, track_data, bytes, cudaMemcpyDeviceToDevice, stream);
-  cudaEvent_t e0, e1, e2;
-  cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+  TrackData *copy_w = nullptr, *copy_s = nullptr;
+  cudaMallocAsync(&copy_w, bytes, stream);
+  cudaMallocAsync(&copy_s, bytes, stream);
+  cudaMemcpyAsync(copy_w, track_data, bytes, cudaMemcpyDeviceToDevice, stream);
+  cudaMemcpyAsync(copy_s, track_data, bytes, cudaMemcpyDeviceToDevice, stream);
+  cudaEvent_t e0, e1, e2, e3;
+  cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventCreate(&e3);
   cudaEventRecord(e0, stream);
   launch_st_original(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, track_data, num_tracks,
                      n_shift_only_iterations, n_full_mapping_iterations, stream);
   cudaEventRecord(e1, stream);
-  launch_st_warp(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, copy, num_tracks,
+  launch_st_warp(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, copy_w, num_tracks,
                  n_shift_only_iterations, n_full_mapping_iterations, stream);
   cudaEventRecord(e2, stream);
-  TrackData* host_o = new TrackData[num_tracks];
-  TrackData* host_w = new TrackData[num_tracks];
-  cudaMemcpyAsync(host_o, track_data, bytes, cudaMemcpyDeviceToHost, stream);
-  cudaMemcpyAsync(host_w, copy, bytes, cudaMemcpyDeviceToHost, stream);
-  cudaFreeAsync(copy, stream);
+  launch_st_serial_ref(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, copy_s, num_tracks,
+                       n_shift_only_iterations, n_full_mapping_iterations, stream);
+  cudaEventRecord(e3, stream);
+  TrackData* h_o = new TrackData[num_tracks];
+  TrackData* h_w = new TrackData[num_tracks];
+  TrackData* h_s = new TrackData[num_tracks];
+  cudaMemcpyAsync(h_o, track_data, bytes, cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(h_w, copy_w, bytes, cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(h_s, copy_s, bytes, cudaMemcpyDeviceToHost, stream);
+  cudaFreeAsync(copy_w, stream);
+  cudaFreeAsync(copy_s, stream);
   cudaStreamSynchronize(stream);
-  float t1 = 0, t2 = 0;
+  float t1 = 0, t2 = 0, t3 = 0;
   cudaEventElapsedTime(&t1, e0, e1);
   cudaEventElapsedTime(&t2, e1, e2);
-  cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
-  ++calls; ms_orig += t1; ms_warp += t2; tracks += num_tracks;
-  for (int i = 0; i < num_tracks; ++i) {
-    if (host_o[i].track_status == host_w[i].track_status) ++agree;
-    if (host_o[i].track_status && host_w[i].track_status) {
-      ++both;
-      const double dx = host_o[i].track.x - host_w[i].track.x, dy = host_o[i].track.y - host_w[i].track.y;
-      const double d = std::sqrt(dx * dx + dy * dy);
-      if (d > max_track_diff) max_track_diff = d;
-      if (d > 0.05) ++track_diff_over;
-      const double dn = std::fabs(host_o[i].ncc - host_w[i].ncc);
-      if (dn > max_ncc_diff) max_ncc_diff = dn;
+  cudaEventElapsedTime(&t3, e2, e3);
+  cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
+  ++calls; tracks += num_tracks; ms_orig += t1; warp.ms += t2; serial.ms += t3;
+  auto compare = [&](const TrackData* h, Stats& st) {
+    for (int i = 0; i < num_tracks; ++i) {
+      if (h_o[i].track_status == h[i].track_status) ++st.agree;
+      if (h_o[i].track_status && h[i].track_status) {
+        ++st.both;
+        const double dx = h_o[i].track.x - h[i].track.x, dy = h_o[i].track.y - h[i].track.y;
+        const double d = std::sqrt(dx * dx + dy * dy);
+        if (d > st.max_track) st.max_track = d;
+        if (d > 0.05) ++st.over;
+        const double dn = std::fabs(h_o[i].ncc - h[i].ncc);
+        if (dn > st.max_ncc) st.max_ncc = dn;
+      }
     }
-  }
-  delete[] host_o;
-  delete[] host_w;
+  };
+  compare(h_w, warp);
+  compare(h_s, serial);
+  delete[] h_o;
+  delete[] h_w;
+  delete[] h_s;
   if (calls % 25 == 1) {
-    std::fprintf(stderr,
-                 "[cuvslam st_track check] calls %llu tracks %llu status_agree %.4f both_ok %llu max_track_diff_px %.5f "
-                 "track_diff>0.05px %llu max_ncc_diff %.6f mean_ms orig %.3f warp %.3f\n",
-                 (unsigned long long)calls, (unsigned long long)tracks, tracks ? double(agree) / tracks : 1.0,
-                 (unsigned long long)both, max_track_diff, (unsigned long long)track_diff_over, max_ncc_diff,
-                 ms_orig / calls, ms_warp / calls);
+    auto line = [&](const char* name, const Stats& st) {
+      std::fprintf(stderr,
+                   "[cuvslam st_track check] %s calls %llu tracks %llu status_agree %.4f both_ok %llu "
+                   "max_track_diff_px %.5f track_diff>0.05px %llu max_ncc_diff %.6f mean_ms orig %.3f variant %.3f\n",
+                   name, (unsigned long long)calls, (unsigned long long)tracks,
+                   tracks ? double(st.agree) / tracks : 1.0, (unsigned long long)st.both, st.max_track,
+                   (unsigned long long)st.over, st.max_ncc, ms_orig / calls, st.ms / calls);
+    };
+    line("warp32", warp);
+    line("serial1", serial);
   }
   return cudaGetLastError();
 }
