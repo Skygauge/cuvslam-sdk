@@ -15,6 +15,7 @@
  * of the software or derivative works thereof, you agree to be bound by this License.
  */
 
+#include <cstdlib>
 #include <iostream>
 
 #include <cuda_runtime_api.h>
@@ -515,23 +516,33 @@ void IMUBundlerGpuFixedVel::SetValues(const ImuBAProblem& problem) {
 
 void IMUBundlerGpuFixedVel::AllocateBuffers() {
   TRACE_EVENT ev = profiler_domain_.trace_event("GPU AllocateBuffers()", profiler_color_);
+  // CUVSLAM_SBA_HEADROOM=1 (Skygauge experiment): grow observation/point buffers to 2x the need, so new high-water
+  // marks rarely reallocate. Each reallocation frees device/pinned arrays (cudaFree/cudaFreeHost synchronize the
+  // device and block other threads' CUDA calls, e.g. odometry's next frame, nsys Ajax 2026-11-28). Pose/inertial
+  // buffers stay exact (their offsets encode the layout). Default: exact sizes as before.
+  static const bool headroom = [] {
+    const char* v = std::getenv("CUVSLAM_SBA_HEADROOM");
+    return v && v[0] == '1';
+  }();
+  const int obs_cap = headroom ? 2 * num_observations : num_observations;
+  const int pts_cap = headroom ? 2 * num_points : num_points;
 
   if (num_observations > num_observations_allocated) {
-    problem_point_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(num_observations);
-    problem_pose_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(num_observations);
-    problem_camera_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int8_t>>(num_observations);
-    problem_observation_xys = std::make_unique<cuvslam::cuda::GPUArrayPinned<float>>(2 * num_observations);
+    problem_point_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(obs_cap);
+    problem_pose_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(obs_cap);
+    problem_camera_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int8_t>>(obs_cap);
+    problem_observation_xys = std::make_unique<cuvslam::cuda::GPUArrayPinned<float>>(2 * obs_cap);
     problem_observation_infos =
-        std::make_unique<cuvslam::cuda::GPUArrayPinned<cuvslam::cuda::Matf22>>(num_observations);
-    problem_point_observation_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(num_observations);
-    problem_pose_observation_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(num_observations);
-    model_repr_jacobians_jr = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf23>>(num_observations);
-    model_repr_jacobians_jt = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf23>>(num_observations);
-    model_repr_jacobians_jp = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf23>>(num_observations);
-    model_repr_robustifier_weights = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(num_observations);
-    model_reprojection_residuals = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(2 * num_observations);
-    working_partial_costs = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>((num_observations + 31) / 32);
-    num_observations_allocated = num_observations;
+        std::make_unique<cuvslam::cuda::GPUArrayPinned<cuvslam::cuda::Matf22>>(obs_cap);
+    problem_point_observation_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(obs_cap);
+    problem_pose_observation_ids = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(obs_cap);
+    model_repr_jacobians_jr = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf23>>(obs_cap);
+    model_repr_jacobians_jt = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf23>>(obs_cap);
+    model_repr_jacobians_jp = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf23>>(obs_cap);
+    model_repr_robustifier_weights = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(obs_cap);
+    model_reprojection_residuals = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(2 * obs_cap);
+    working_partial_costs = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>((obs_cap + 31) / 32);
+    num_observations_allocated = obs_cap;
   }
 
   if (num_poses > num_poses_allocated) {
@@ -588,15 +599,15 @@ void IMUBundlerGpuFixedVel::AllocateBuffers() {
   }
 
   if (num_points > num_points_allocated) {
-    problem_points = std::make_unique<cuvslam::cuda::GPUArrayPinned<float>>(3 * num_points);
-    problem_point_num_observations = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(num_points);
-    problem_point_start_observation_id = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(num_points);
-    update_point = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * num_points);
-    update_point_step = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * num_points);
-    full_system_point_block = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf33>>(num_points);
-    full_system_point_rhs = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * num_points);
-    reduced_system_point_rhs = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * num_points);
-    num_points_allocated = num_points;
+    problem_points = std::make_unique<cuvslam::cuda::GPUArrayPinned<float>>(3 * pts_cap);
+    problem_point_num_observations = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(pts_cap);
+    problem_point_start_observation_id = std::make_unique<cuvslam::cuda::GPUArrayPinned<int>>(pts_cap);
+    update_point = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * pts_cap);
+    update_point_step = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * pts_cap);
+    full_system_point_block = std::make_unique<cuvslam::cuda::GPUOnlyArray<cuvslam::cuda::Matf33>>(pts_cap);
+    full_system_point_rhs = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * pts_cap);
+    reduced_system_point_rhs = std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * pts_cap);
+    num_points_allocated = pts_cap;
   }
 
   if (num_poses_opt > num_poses_opt_allocated) {
@@ -648,13 +659,13 @@ void IMUBundlerGpuFixedVel::AllocateBuffers() {
   if ((!full_system_point_pose_block_transposed) ||
       ((int)(full_system_point_pose_block_transposed->size()) < 3 * num_points * 6 * num_poses_opt)) {
     full_system_point_pose_block_transposed =
-        std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * num_points * 6 * num_poses_opt);
+        std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>((headroom ? 2 : 1) * 3 * num_points * 6 * num_poses_opt);
   }
 
   if ((!reduced_system_camera_backsub_block_transposed) ||
       ((int)(reduced_system_camera_backsub_block_transposed->size()) < 3 * num_points * 6 * num_poses_opt)) {
     reduced_system_camera_backsub_block_transposed =
-        std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>(3 * num_points * 6 * num_poses_opt);
+        std::make_unique<cuvslam::cuda::GPUOnlyArray<float>>((headroom ? 2 : 1) * 3 * num_points * 6 * num_poses_opt);
   }
 
   if (!working_buffer_solver_info) {
