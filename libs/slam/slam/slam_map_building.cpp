@@ -161,11 +161,25 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
   to_remove_.reserve(staging3d_.size());
 
   for (auto& [track_id, staging] : staging3d_) {
+    const bool lost = frame_data.tracks3d_rel.find(track_id) == frame_data.tracks3d_rel.end();
+    if (lost && !staging.fd && !staging.keyframes.empty()) {
+      // A lost track without a descriptor can never become a landmark (LSIGrid::AddLandmark rejects an empty
+      // descriptor), so it leaves staging after the usual grace whether or not this keyframe has images. Keyframes
+      // queued while SLAM is busy arrive without images; keeping such entries until an imaged keyframe grew staging3d_
+      // without bound once SLAM lagged (13 M entries, this loop saturating the SLAM thread).
+      if (staging.num_frames_not_tracked < staging_keyframes_thresh_) {
+        staging.num_frames_not_tracked++;
+      } else {
+        to_remove_.push_back(track_id);
+      }
+      continue;
+    }
+
     if (staging.cam_id >= images.size() || images[staging.cam_id] == nullptr) {
       continue;
     }
 
-    if (frame_data.tracks3d_rel.find(track_id) != frame_data.tracks3d_rel.end()) {
+    if (!lost) {
       continue;  // track is not lost yet
     }
 
