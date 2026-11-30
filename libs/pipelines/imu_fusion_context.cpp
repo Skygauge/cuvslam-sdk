@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 
 /*
  * Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
@@ -58,6 +60,8 @@ bool check_imu_drops(sba_imu::IMUPreintegration& preint, const imu::ImuCalibrati
   const float effective_jitter = std::min(kJitterMarginSamples, expected * 0.5f);
   const float missing = std::max(0.f, expected - actual - effective_jitter);
   const float drop_ratio = missing / expected;
+  if (getenv("CUVSLAM_SM_TRACE") && drop_ratio > 0.1f)
+    fprintf(stderr, "[smtrace] imu drop: expected %.1f actual %.0f dt %.3f freq %.0f\n", expected, actual, dT_s, freq);
   if (drop_ratio > 0.1f) {
     TraceWarning("Lost IMU msgs: %d, Frame time delta = %f [s], drop ratio = %f [%]", static_cast<int>(missing + 0.5f),
                  dT_s, drop_ratio * 100);
@@ -367,6 +371,9 @@ bool ImuFusionContext::gravity_estimation_callback(size_t num_kfs) {
       return false;
     }
     GravityJob job = gravity_job_.get();
+    if (getenv("CUVSLAM_SM_TRACE"))
+      fprintf(stderr, "[smtrace] gravity job done ok=%d gen=%llu/%llu kfs=%zu\n", (int)job.ok,
+              (unsigned long long)job.generation, (unsigned long long)gravity_generation_, job.keyframes.size());
     if (!job.ok || job.generation != gravity_generation_) {
       return false;  // the next call starts a new estimation
     }
@@ -403,8 +410,11 @@ bool ImuFusionContext::gravity_estimation_callback(size_t num_kfs) {
 
   auto recent_map = map_.get_recent_submap(map_.capacity());
   if (recent_map.consecutive_keyframes.size() < num_kfs) {
+    if (getenv("CUVSLAM_SM_TRACE"))
+      fprintf(stderr, "[smtrace] gravity callback: map has %zu consecutive kfs < %zu\n", recent_map.consecutive_keyframes.size(), num_kfs);
     return false;
   }
+  if (getenv("CUVSLAM_SM_TRACE")) fprintf(stderr, "[smtrace] gravity job start kfs=%zu\n", recent_map.consecutive_keyframes.size());
 
   const Isometry3T& rig_from_imu = calib_.rig_from_imu();
   std::vector<sba_imu::Pose> gravity_cache;

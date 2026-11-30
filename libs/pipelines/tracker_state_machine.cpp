@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 
 /*
  * Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
@@ -41,6 +43,20 @@ bool StateMachine::ready_to_init(int64_t ts_ns, const StateMachineSettings& s) c
 }
 
 StateMachine::State StateMachine::on_event(Event e, int64_t ts_ns, bool is_keyframe, const StateMachineSettings& s) {
+  {  // TEST-ONLY trace: per-second event counts (CUVSLAM_SM_TRACE)
+    static const bool on = getenv("CUVSLAM_SM_TRACE") != nullptr;
+    static int64_t sec = -1; static int n[4] = {0, 0, 0, 0}; static int kf = 0;
+    if (on) {
+      n[static_cast<int>(e)]++; kf += is_keyframe;
+      if (ts_ns / 1000000000 != sec) {
+        fprintf(stderr, "[smtrace] t=%lld ok=%d failed=%d dropped=%d reset=%d kf=%d timeline=%zu span=%.1fs state=%d\n",
+                (long long)(ts_ns / 1000000000), n[0], n[1], n[2], n[3], kf, keyframe_timeline_.size(),
+                keyframe_timeline_.empty() ? 0.0 : (keyframe_timeline_.back() - keyframe_timeline_.front()) * 1e-9,
+                static_cast<int>(state_));
+        sec = ts_ns / 1000000000; n[0] = n[1] = n[2] = n[3] = 0; kf = 0;
+      }
+    }
+  }
   switch (e) {
     case Event::Reset:
       reset();
