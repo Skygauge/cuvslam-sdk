@@ -488,7 +488,12 @@ bool ImuFusionContext::try_static_init(int64_t time_ns) {
   // At rest the accelerometer reads -g: gravity in the world frame is -R_world_from_imu * mean specific force.
   const Vector3T gravity = -(now.linear() * acc_mean).normalized() * g;
   gravity_generation_++;  // a pending keyframe-window estimation must not overwrite this
-  const Vector3T acc_bias = Vector3T::Zero();
+  // The model fixes |g| (GRAVITY_VALUE). At rest acc = -R^T g + b, so the rest residual along gravity is accelerometer
+  // bias: b = acc_mean - acc_mean/|acc_mean| * |g|. Leaving it at 0 makes every preintegration disagree with the
+  // model by (|acc_mean| - |g|); over the parked keyframe gap before takeoff (39 s measured in HITL, local |g| 9.80665 vs
+  // 9.81) that is 0.5 * 0.0034 * 39^2 = 2.5 m, which the first inertial SBA after liftoff resolved as a 0.16 m
+  // one-frame vertical pose step. Local gravity and real accelerometer bias both differ from 9.81 the same way.
+  const Vector3T acc_bias = acc_mean - acc_mean.normalized() * g;
   const Vector3T gyro_bias = gyro_mean;
   auto recent_map = map_.get_recent_submap(map_.capacity());
   for (const auto& kf : recent_map.consecutive_keyframes) {
@@ -505,8 +510,8 @@ bool ImuFusionContext::try_static_init(int64_t time_ns) {
   live.acc_bias = acc_bias;
   snap_to_keyframe_pose(live);
   map_.set_gravity(gravity);
-  TraceMessage("IMU initialized at rest: %zu samples, |g| %.3f, gyro bias %.4f rad/s, acc dev %.3f, gyro dev %.4f\n", n,
-               acc_mean.norm(), gyro_mean.norm(), acc_dev, gyro_dev);
+  TraceMessage("IMU initialized at rest: %zu samples, |g| %.3f, gyro bias %.4f rad/s, acc bias %.4f m/s^2, acc dev %.3f, gyro dev %.4f\n",
+               n, acc_mean.norm(), gyro_mean.norm(), acc_bias.norm(), acc_dev, gyro_dev);
   return true;
 }
 
