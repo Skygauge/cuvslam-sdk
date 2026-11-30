@@ -68,6 +68,27 @@ TEST(StateMachineTest, UninitializedToOkOnSuccessfulInit) {
   EXPECT_EQ(cb.calls(), 1);
 }
 
+TEST(StateMachineTest, MarkInitializedEntersOkWithoutKeyframesAndSuppressesCallback) {
+  StateMachine sm;
+  const StateMachineSettings s = small_settings();  // gravity_update_period_ns = 5e12: no refresh in this test
+  CallbackCounter cb(/*result=*/true);
+  sm.set_gravity_init_fn([&](size_t n) { return cb(n); });
+
+  int64_t ts = 0;
+  sm.on_event(StateMachine::Event::FrameOk, ts, /*is_keyframe=*/true, s);  // one keyframe: far from the window
+  ts += kFrameDt;
+  sm.mark_initialized(ts);  // static (at-rest) initialization
+  EXPECT_EQ(sm.state(), StateMachine::State::Ok);
+  for (int i = 0; i < 10; ++i) {
+    ts += kFrameDt;
+    EXPECT_EQ(sm.on_event(StateMachine::Event::FrameOk, ts, /*is_keyframe=*/true, s), StateMachine::State::Ok);
+  }
+  EXPECT_EQ(cb.calls(), 0);  // the keyframe-window estimation does not run again until the refresh period
+  // A full reset still returns to Uninitialized.
+  sm.on_event(StateMachine::Event::Reset, ts, /*is_keyframe=*/false, s);
+  EXPECT_EQ(sm.state(), StateMachine::State::Uninitialized);
+}
+
 TEST(StateMachineTest, FailedCallbackKeepsTimelineAndStaysInitializing) {
   StateMachine sm;
   const StateMachineSettings s = small_settings();

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <deque>
+
 #include <future>
 #include <optional>
 #include <vector>
@@ -121,6 +123,12 @@ public:
   Vector3T acc_bias() const { return prev_pose_.acc_bias; }
 
 private:
+  // Static initialization: while the rig rests (IMU and visual pose both still over kStaticWindowNs), gravity is
+  // the mean specific force, the gyro bias the mean angular rate, the velocity zero and the accelerometer bias zero
+  // (not separable from gravity at rest). Returns true when it initialized the IMU state.
+  bool try_static_init(int64_t time_ns);
+  std::deque<std::pair<int64_t, Isometry3T>> static_poses_;  // recent visually solved IMU poses (world_from_imu)
+
   // Body of the SBA-init step run after gravity optimization. Re-triangulates landmarks using
   // IMU-refined poses and refines (poses, points, biases, velocities) jointly with cuNLS-CPU.
   void run_imu_sba_init(const map::UnifiedMap::SubMap& recent_map, const Vector3T& gravity,

@@ -31,6 +31,15 @@ using Vector15T = Eigen::Matrix<float, 15, 1>;
 
 namespace {
 
+// Static initialization thresholds (try_static_init): window and stillness bounds.
+constexpr int64_t kStaticWindowNs = 2000000000;  // 2 s
+constexpr float kStaticMaxTranslationM = 0.01f;
+constexpr float kStaticMaxRotationRad = 0.0087f;  // 0.5 deg
+constexpr float kStaticMaxGravityErr = 0.5f;      // |mean specific force| - |g|, m/s^2
+constexpr float kStaticMaxAccDev = 0.5f;          // max sample deviation from the mean, m/s^2
+constexpr float kStaticMaxGyroDev = 0.05f;        // rad/s
+constexpr float kStaticMaxGyroBias = 0.05f;       // rad/s
+
 // Reports whether the IMU stream covers the frame interval reliably. Counts samples in the
 // preintegration vs the nominal expected count (calib.frequency * dT), absorbing a small jitter
 // margin so normal sub-sample phase offsets don't flag as drops. The previous check truncated the
@@ -130,6 +139,7 @@ void ImuFusionContext::register_gravity_callback() {
 
 void ImuFusionContext::reset() {
   gravity_generation_++;  // a running gravity estimation belongs to the discarded state
+  static_poses_.clear();
   imu_storage_.clear();
   sm_.reset();
   is_first_run_ = true;
@@ -260,6 +270,16 @@ ImuFusionContext::FrameResult ImuFusionContext::finalize_frame(bool pnp_result, 
       event = pnp_result ? StateMachine::Event::FrameOk : StateMachine::Event::FrameFailed;
     }
     imu_state = sm_.on_event(event, time_ns, is_keyframe, sm_settings);
+  }
+  if (pnp_result) {
+    static_poses_.emplace_back(time_ns, curr_pose_.w_from_imu);
+    while (!static_poses_.empty() && static_poses_.front().first < time_ns - 2 * kStaticWindowNs) static_poses_.pop_front();
+  } else {
+    static_poses_.clear();
+  }
+  if (imu_state != StateMachine::State::Ok && pnp_result && no_drops && try_static_init(time_ns)) {
+    sm_.mark_initialized(time_ns);
+    imu_state = StateMachine::State::Ok;
   }
 
   // Re-anchor on every visual solve, also before gravity init: add_measurement() integrates every IMU sample into
@@ -429,6 +449,65 @@ bool ImuFusionContext::gravity_estimation_callback(size_t num_kfs) {
   gravity_job_ = std::async(std::launch::async, &ImuFusionContext::estimate_gravity, this, std::move(recent_map),
                             std::move(gravity_cache), std::move(observations_per_kf), gravity_generation_);
   return false;
+}
+
+bool ImuFusionContext::try_static_init(int64_t time_ns) {
+  // Visual stillness over the window (constant-velocity flight also reads -g on the accelerometer).
+  if (static_poses_.empty() || time_ns - static_poses_.front().first < kStaticWindowNs) return false;
+  const Isometry3T& now = static_poses_.back().second;
+  for (auto it = static_poses_.rbegin(); it != static_poses_.rend() && it->first >= time_ns - kStaticWindowNs; ++it) {
+    const Isometry3T d = it->second.inverse() * now;
+    if (d.translation().norm() > kStaticMaxTranslationM) return false;
+    if (Eigen::AngleAxis<float>(d.linear()).angle() > kStaticMaxRotationRad) return false;
+  }
+  // IMU stillness over the same window.
+  Vector3T acc_sum = Vector3T::Zero(), gyro_sum = Vector3T::Zero();
+  int64_t first_ns = -1, last_ns = -1;
+  size_t n = 0;
+  imu_storage_.iterate_from_to(time_ns - kStaticWindowNs, time_ns, [&](const imu::ImuMeasurement& m) {
+    acc_sum += m.linear_acceleration; gyro_sum += m.angular_velocity; ++n;
+    if (first_ns < 0) first_ns = m.time_ns;
+    last_ns = m.time_ns;
+  });
+  const float freq = calib_.frequency();
+  if (n < 10 || (freq > 0.f && float(n) < 0.8f * freq * float(kStaticWindowNs) * 1e-9f) ||
+      last_ns - first_ns < kStaticWindowNs * 8 / 10) {
+    return false;
+  }
+  const Vector3T acc_mean = acc_sum / float(n), gyro_mean = gyro_sum / float(n);
+  float acc_dev = 0.f, gyro_dev = 0.f;
+  imu_storage_.iterate_from_to(time_ns - kStaticWindowNs, time_ns, [&](const imu::ImuMeasurement& m) {
+    acc_dev = std::max(acc_dev, (m.linear_acceleration - acc_mean).norm());
+    gyro_dev = std::max(gyro_dev, (m.angular_velocity - gyro_mean).norm());
+  });
+  const float g = optimizer_.get_default_gravity().norm();
+  if (std::abs(acc_mean.norm() - g) > kStaticMaxGravityErr || acc_dev > kStaticMaxAccDev ||
+      gyro_dev > kStaticMaxGyroDev || gyro_mean.norm() > kStaticMaxGyroBias) {
+    return false;
+  }
+  // At rest the accelerometer reads -g: gravity in the world frame is -R_world_from_imu * mean specific force.
+  const Vector3T gravity = -(now.linear() * acc_mean).normalized() * g;
+  gravity_generation_++;  // a pending keyframe-window estimation must not overwrite this
+  const Vector3T acc_bias = Vector3T::Zero();
+  const Vector3T gyro_bias = gyro_mean;
+  auto recent_map = map_.get_recent_submap(map_.capacity());
+  for (const auto& kf : recent_map.consecutive_keyframes) {
+    const map::State st = kf.keyframe->get_state();
+    kf.keyframe->set_state({st.rig_from_w, Vector3T::Zero(), acc_bias, gyro_bias});
+    if (kf.preintegration) {
+      kf.preintegration->SetNewBias(gyro_bias, acc_bias);
+      kf.preintegration->Reintegrate(calib_);
+    }
+  }
+  sba_imu::Pose live = curr_pose_;
+  live.velocity = Vector3T::Zero();
+  live.gyro_bias = gyro_bias;
+  live.acc_bias = acc_bias;
+  snap_to_keyframe_pose(live);
+  map_.set_gravity(gravity);
+  TraceMessage("IMU initialized at rest: %zu samples, |g| %.3f, gyro bias %.4f rad/s, acc dev %.3f, gyro dev %.4f\n", n,
+               acc_mean.norm(), gyro_mean.norm(), acc_dev, gyro_dev);
+  return true;
 }
 
 ImuFusionContext::GravityJob ImuFusionContext::estimate_gravity(

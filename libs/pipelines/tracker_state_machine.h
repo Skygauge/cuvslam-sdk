@@ -87,6 +87,10 @@ public:
 
   void reset();
 
+  // Static initialization (gravity, gyro bias and zero velocity taken from a stationary interval) completed
+  // outside the keyframe-window gravity callback: enter Ok as a successful callback would.
+  void mark_initialized(int64_t ts_ns);
+
 private:
   bool ready_to_init(int64_t ts_ns, const StateMachineSettings& s) const;
 

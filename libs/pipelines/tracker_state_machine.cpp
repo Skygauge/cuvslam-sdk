@@ -30,6 +30,12 @@ void StateMachine::reset() {
   state_ = State::Uninitialized;
 }
 
+void StateMachine::mark_initialized(int64_t ts_ns) {
+  state_ = State::Ok;
+  last_gravity_estimation_time_ns_ = ts_ns;
+  last_successful_frame_time_ns_ = ts_ns;
+}
+
 bool StateMachine::ready_to_init(int64_t ts_ns, const StateMachineSettings& s) const {
   if (keyframe_timeline_.size() < s.min_num_kf_for_gravity) {
     return false;
