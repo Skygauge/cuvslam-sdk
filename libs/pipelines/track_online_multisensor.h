@@ -109,6 +109,10 @@ private:
   // Visual-only path state.
   Isometry3T prev_rig_from_world_{Isometry3T::Identity()};
   Matrix6T prev_static_info_exp_{Matrix6T::Zero()};
+  // Time of the last committed keyframe (inertial path). Preintegrations are float32 and span keyframe to keyframe;
+  // over a long parked interval the gravity term cancels catastrophically (43 s: -0.24 m position error), so the
+  // inertial path never lets a keyframe gap exceed kMaxInertialKeyframeGapNs.
+  int64_t last_keyframe_ns_ = -1;
 
   // Inertial path state. Allocated only when constructed with an IMU calibration.
   bool with_imu_ = false;

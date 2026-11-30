@@ -121,6 +121,7 @@ void SolverSfMMultisensor::reset() {
   }
   prev_rig_from_world_ = Isometry3T::Identity();
   prev_static_info_exp_.setZero();
+  last_keyframe_ns_ = -1;
 }
 
 bool SolverSfMMultisensor::solveNextFrame(int64_t time_ns, const sof::FrameState& frameState,
@@ -192,12 +193,23 @@ bool SolverSfMMultisensor::solveNextFrameVisualOnly(int64_t time_ns, const sof::
   return result;
 }
 
-bool SolverSfMMultisensor::solveNextFrameInertial(int64_t time_ns, const sof::FrameState& frameState,
+namespace {
+// Float32 preintegration error at rest grows ~T^2 (2 s: ~1 mm; 43 s: 0.24 m measured against a double reference).
+constexpr int64_t kMaxInertialKeyframeGapNs = 2000000000;  // 2 s
+}  // namespace
+
+bool SolverSfMMultisensor::solveNextFrameInertial(int64_t time_ns, const sof::FrameState& sofFrameState,
                                                   const MulticamObservations& observations,
                                                   const pnp::RGBDInfos& depth_infos, Isometry3T& world_from_rig,
                                                   Matrix6T& static_info_exp, std::vector<Track2D>* tracks2d,
                                                   Tracks3DMap* tracks3d) {
   TRACE_EVENT ev = profiler_domain_.trace_event("SolverSfMMultisensor::solveNextFrame(inertial)", profiler_color_);
+  // Bound the preintegration span: a parked or hovering rig makes few visual keyframes (39 s measured before takeoff).
+  const sof::FrameState frameState =
+      (sofFrameState != sof::FrameState::Key && last_keyframe_ns_ >= 0 &&
+       time_ns - last_keyframe_ns_ > kMaxInertialKeyframeGapNs)
+          ? sof::FrameState::Key
+          : sofFrameState;
 
   flatten_observations(observations, obs_vector_);
   RERUN(logObservations, obs_vector_, rig_, "world/camera_0/images/observations", Color(255, 165, 0));
@@ -254,6 +266,7 @@ bool SolverSfMMultisensor::solveNextFrameInertial(int64_t time_ns, const sof::Fr
     map::State state = imu_->build_keyframe_state(prev_rig_from_world_, frame.lost);
     process_keyframe(time_ns, world_from_rig, obs_vector_, depth_infos, state, imu_->last_kf_preint());
     imu_->on_keyframe_committed(frame.lost);
+    last_keyframe_ns_ = time_ns;
   }
 
   if (tracks2d && tracks3d) {
