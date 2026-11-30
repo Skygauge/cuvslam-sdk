@@ -262,7 +262,12 @@ ImuFusionContext::FrameResult ImuFusionContext::finalize_frame(bool pnp_result, 
     imu_state = sm_.on_event(event, time_ns, is_keyframe, sm_settings);
   }
 
-  if (pnp_result && imu_state == StateMachine::State::Ok) {
+  // Re-anchor on every visual solve, also before gravity init: add_measurement() integrates every IMU sample into
+  // last_valid_pose_.preintegration, so an anchor held from before init grew without bound and the first successful
+  // gravity apply (snap_to_keyframe_pose -> Reintegrate) re-integrated all of it inline in Track (measured in flight:
+  // 120-170 ms after ~12 min uninitialized). IMU-only integration reads this anchor only in State::Ok, and the
+  // gravity apply overwrites its velocity and biases.
+  if (pnp_result) {
     last_valid_pose_ = curr_pose_;
     last_valid_pose_.preintegration = sba_imu::IMUPreintegration(curr_pose_.gyro_bias, curr_pose_.acc_bias);
   }
