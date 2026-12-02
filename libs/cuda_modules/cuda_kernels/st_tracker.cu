@@ -17,6 +17,8 @@
 #include <assert.h>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 
 #include "cuda_modules/cuda_kernels/cuda_kernels.h"
 
@@ -1370,16 +1372,463 @@ __global__ void st_build_cache_kernel(Pyramid previous_image, TrackData* tracks,
   cache_index = x;
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Warp-per-track variant of st_track_with_cache_kernel (Skygauge experiment, CUVSLAM_ST_TRACK_WARP).
+// Same algorithm, iteration logic and solver; the 9x9 patch is spread over the 32 lanes of one warp (pixel p = lane + 32k)
+// and every patch sum is a butterfly warp reduction, so all lanes hold identical totals and control flow stays
+// warp-uniform. Only the floating-point summation order differs from the one-thread-per-track kernel. The original keeps
+// ~5x81 floats per thread (spilled) and runs one warp per SM for 7-48 ms per launch; resident that long on a GPU shared
+// with a renderer it delays the odometry kernels of the same process (nsys, Ajax 2026-11-28).
+#define ST_WARP_TRACKS_PER_BLOCK 4
+
+// LANES = 32: warp per track (production variant). LANES = 1: one thread per track with the same code and sums
+// accumulated in the original's pixel order (check-only reference that isolates summation-order effects).
+template <int LANES>
+__device__ __forceinline__ float st_warp_sum(float v) {
+  if constexpr (LANES == WARP_SIZE) {
+#pragma unroll
+    for (int o = WARP_SIZE / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  }
+  return v;
+}
+
+template <int LANES>
+__device__ __forceinline__ bool st_warp_all(bool b) {
+  if constexpr (LANES == WARP_SIZE) return __all_sync(0xffffffffu, b);
+  return b;
+}
+
+template <int LANES>
+__global__ void st_track_with_cache_warp_kernel(Pyramid currentGradXPyramid, Pyramid currentGradYPyramid,
+                                                Pyramid currentImagePyramid, PointCacheDataT* cache_data,
+                                                TrackData* track_data, int num_tracks, unsigned n_shift_only_iterations,
+                                                unsigned n_full_mapping_iterations) {
+  constexpr int ST_WARP_PIX = (PATCH_SIZE + LANES - 1) / LANES;
+  const int lane = threadIdx.x;
+  const int x = blockIdx.x * blockDim.y + threadIdx.y;
+  if (x >= num_tracks) {
+    return;  // whole warp: one track per warp
+  }
+
+  // Per-lane pixels and their constant weights.
+  int pidx[ST_WARP_PIX];
+  bool pvalid[ST_WARP_PIX];
+  float pix_x[ST_WARP_PIX], pix_y[ST_WARP_PIX];
+  float w_g[ST_WARP_PIX], w_x[ST_WARP_PIX], w_y[ST_WARP_PIX], w_xx[ST_WARP_PIX], w_xy[ST_WARP_PIX], w_yy[ST_WARP_PIX];
+#pragma unroll
+  for (int k = 0; k < ST_WARP_PIX; ++k) {
+    const int pi = lane + LANES * k;
+    pvalid[k] = pi < PATCH_SIZE;
+    pidx[k] = pvalid[k] ? pi : 0;
+    pix_x[k] = (float)(pidx[k] % PATCH_DIM);
+    pix_y[k] = (float)(pidx[k] / PATCH_DIM);
+    w_g[k] = pvalid[k] ? gauss_coeffs[pidx[k]] : 0.f;
+    w_x[k] = pvalid[k] ? x_patch[pidx[k]] : 0.f;
+    w_y[k] = pvalid[k] ? y_patch[pidx[k]] : 0.f;
+    w_xx[k] = pvalid[k] ? xx_patch[pidx[k]] : 0.f;
+    w_xy[k] = pvalid[k] ? xy_patch[pidx[k]] : 0.f;
+    w_yy[k] = pvalid[k] ? yy_patch[pidx[k]] : 0.f;
+  }
+
+  TrackData& td = track_data[x];
+  const float2 track_in = td.track;
+  const float2 offset = td.offset;
+  const float search_radius_px = td.search_radius_px;
+  const float ncc_threshold = td.ncc_threshold;
+  const float4 initial_guess_map = td.initial_guess_map;
+  const int cache_index = td.cache_index;
+
+  bool status = false;
+  bool write_track = false, write_info = false, write_ncc = false;
+  float ncc_out = 0.f;
+  float2 xy_out = track_in;
+
+  do {
+    if (cache_index == -1) break;
+    const PointCacheDataT& data = cache_data[cache_index];
+    const uint32_t levels_mask = data.level_mask;
+    if (search_radius_px < 0.f) break;
+
+    const int coarsest_level = min(currentImagePyramid.levels - 1, (int)(log1pf(search_radius_px)));
+    const float scale = 1.f / static_cast<float>(1 << coarsest_level);
+    const float shift = 0.5f;
+    float4 map = initial_guess_map;
+    float2 xy = {(track_in.x + offset.x - shift) * scale + shift, (track_in.y + offset.y - shift) * scale + shift};
+    bool isConverged = false;
+    bool failed = false;
+
+    for (int level = coarsest_level; level >= 0; --level) {
+      cudaTextureObject_t grad_x = currentGradXPyramid.level_tex[level];
+      cudaTextureObject_t grad_y = currentGradYPyramid.level_tex[level];
+      cudaTextureObject_t curr_image = currentImagePyramid.level_tex[level];
+      Size level_size = currentImagePyramid.level_sizes[level];
+
+      if (!isPointInImage(xy, level_size)) { failed = true; break; }
+
+      if ((levels_mask & (1 << level)) == 0) {
+        if (level > 0) {
+          xy.x = xy.x * 2.f - 0.5f;
+          xy.y = xy.y * 2.f - 0.5f;
+          continue;
+        }
+      }
+
+      float prev[ST_WARP_PIX];
+#pragma unroll
+      for (int k = 0; k < ST_WARP_PIX; ++k) prev[k] = pvalid[k] ? data.patch[PATCH_SIZE * level + pidx[k]] : 0.f;
+      const float prev_patch_sum = data.patch_sums[level];
+
+      bool refine_mapping_status = true;
+      {
+        float4 map_ = map;
+        float2 xy_ = xy;
+        write_info = true;  // info_mat = default observation info
+
+        const unsigned n_iterations = n_shift_only_iterations + n_full_mapping_iterations;
+        for (unsigned i = 0; i < n_iterations; ++i) {
+          const bool full_mapping = i >= n_shift_only_iterations;
+          if (!isPointInImage(xy_, level_size)) { refine_mapping_status = false; break; }
+
+          float cur[ST_WARP_PIX], gx[ST_WARP_PIX], gy[ST_WARP_PIX], res[ST_WARP_PIX];
+          float s_cur = 0.f, s_gx = 0.f, s_gy = 0.f;
+          bool lane_good = true;
+          if (is_identity(map_)) {
+            const float xmin = xy_.x - PATCH_HALF + 0.5f;
+            const float xmax = xmin + PATCH_DIM;
+            const float ymin = xy_.y - PATCH_HALF + 0.5f;
+            const float ymax = ymin + PATCH_DIM;
+            lane_good = !(xmin < 0 || xmax >= level_size.width || ymin < 0 || ymax >= level_size.height);
+#pragma unroll
+            for (int k = 0; k < ST_WARP_PIX; ++k) {
+              cur[k] = gx[k] = gy[k] = 0.f;
+              if (lane_good && pvalid[k]) {
+                cur[k] = tex2D<float>(curr_image, xmin + pix_x[k], ymin + pix_y[k]);
+                gx[k] = tex2D<float>(grad_x, xmin + pix_x[k], ymin + pix_y[k]);
+                gy[k] = tex2D<float>(grad_y, xmin + pix_x[k], ymin + pix_y[k]);
+              }
+              s_cur += cur[k]; s_gx += gx[k]; s_gy += gy[k];
+            }
+          } else {
+            const float2 xy00 = {xy_.x - 0.5f - PATCH_LAST_ID * (map_.x + map_.y) / 2.f,
+                                 xy_.y - 0.5f - PATCH_LAST_ID * (map_.z + map_.w) / 2.f};
+#pragma unroll
+            for (int k = 0; k < ST_WARP_PIX; ++k) {
+              cur[k] = gx[k] = gy[k] = 0.f;
+              if (!pvalid[k]) continue;
+              float _x = xy00.x + map_.x * pix_x[k] + map_.y * pix_y[k];
+              float _y = xy00.y + map_.z * pix_x[k] + map_.w * pix_y[k];
+              if (_x < 0 || _x >= level_size.width || _y < 0 || _y >= level_size.height) { lane_good = false; continue; }
+              _x += 0.5f;
+              _y += 0.5f;
+              cur[k] = tex2D<float>(curr_image, _x, _y);
+              gx[k] = tex2D<float>(grad_x, _x, _y);
+              gy[k] = tex2D<float>(grad_y, _x, _y);
+              s_cur += cur[k]; s_gx += gx[k]; s_gy += gy[k];
+            }
+          }
+          const bool good_patch = st_warp_all<LANES>(lane_good);
+          if (!good_patch) { refine_mapping_status = false; break; }
+          const float curr_patch_sum = st_warp_sum<LANES>(s_cur);
+          const float gx_sum = st_warp_sum<LANES>(s_gx);
+          const float gy_sum = st_warp_sum<LANES>(s_gy);
+
+          const float delta = (curr_patch_sum - prev_patch_sum) / PATCH_SIZE;
+          float a_gxgx = 0.f, a_gxgy = 0.f, a_gygy = 0.f, a_rgx = 0.f, a_rgy = 0.f;
+#pragma unroll
+          for (int k = 0; k < ST_WARP_PIX; ++k) {
+            if (!pvalid[k]) { gx[k] = gy[k] = res[k] = 0.f; continue; }
+            const float gx_normed = gx[k] - gx_sum / PATCH_SIZE;
+            const float gy_normed = gy[k] - gy_sum / PATCH_SIZE;
+            const float weight = w_g[k];
+            const float diff = cur[k] - prev[k] - delta;
+            gx[k] = gx_normed;
+            gy[k] = gy_normed;
+            res[k] = diff;
+            a_gxgx += weight * gx_normed * gx_normed;
+            a_gxgy += weight * gx_normed * gy_normed;
+            a_gygy += weight * gy_normed * gy_normed;
+            a_rgx += weight * diff * gx_normed;
+            a_rgy += weight * diff * gy_normed;
+          }
+          const float w__gxgx = st_warp_sum<LANES>(a_gxgx);
+          const float w__gxgy = st_warp_sum<LANES>(a_gxgy);
+          const float w__gygy = st_warp_sum<LANES>(a_gygy);
+          const float wr_gx = st_warp_sum<LANES>(a_rgx);
+          const float wr_gy = st_warp_sum<LANES>(a_rgy);
+          {
+            const float determinant = w__gxgx * w__gygy - w__gxgy * w__gxgy;
+            const float2 v = {(w__gygy * wr_gx - w__gxgy * wr_gy) / determinant,
+                              (w__gxgx * wr_gy - w__gxgy * wr_gx) / determinant};
+            const float v_norm = sqrt(v.x * v.x + v.y * v.y);
+            isConverged = (v_norm < ST_CONVERGENCE_THRESHOLD);
+            if (isConverged) break;
+          }
+
+          if (full_mapping) {
+            float b[19];
+#pragma unroll
+            for (int j = 0; j < 19; ++j) b[j] = 0.f;
+#pragma unroll
+            for (int k = 0; k < ST_WARP_PIX; ++k) {
+              const float weight = w_g[k];
+              const float gxx = gx[k] * gx[k], gxy = gx[k] * gy[k], gyy = gy[k] * gy[k];
+              const float wx = w_x[k] * weight, wy = w_y[k] * weight;
+              const float wxx = w_xx[k] * weight, wxy = w_xy[k] * weight, wyy = w_yy[k] * weight;
+              const float r = res[k];
+              b[0] += wx * gxx;  b[1] += wx * gxy;  b[2] += wx * gyy;
+              b[3] += wy * gxx;  b[4] += wy * gxy;  b[5] += wy * gyy;
+              b[6] += wxx * gxx; b[7] += wxx * gxy; b[8] += wxx * gyy;
+              b[9] += wxy * gxx; b[10] += wxy * gxy; b[11] += wxy * gyy;
+              b[12] += wyy * gxx; b[13] += wyy * gxy; b[14] += wyy * gyy;
+              b[15] += r * wx * gx[k]; b[16] += r * wx * gy[k]; b[17] += r * wy * gx[k]; b[18] += r * wy * gy[k];
+            }
+#pragma unroll
+            for (int j = 0; j < 19; ++j) b[j] = st_warp_sum<LANES>(b[j]);
+            const float wx_gxgx = b[0], wx_gxgy = b[1], wx_gygy = b[2];
+            const float wy_gxgx = b[3], wy_gxgy = b[4], wy_gygy = b[5];
+            const float wxxgxgx = b[6], wxxgxgy = b[7], wxxgygy = b[8];
+            const float wxygxgx = b[9], wxygxgy = b[10], wxygygy = b[11];
+            const float wyygxgx = b[12], wyygxgy = b[13], wyygygy = b[14];
+            const float wrxgx = b[15], wrxgy = b[16], wrygx = b[17], wrygy = b[18];
+            float t[FULL_MAP_ORDER * FULL_MAP_ORDER] = {
+                wxxgxgx, wxxgxgy, wxygxgx, wxygxgy, wx_gxgx, wx_gxgy, wxxgxgy, wxxgygy, wxygxgy,
+                wxygygy, wx_gxgy, wx_gygy, wxygxgx, wxygxgy, wyygxgx, wyygxgy, wy_gxgx, wy_gxgy,
+                wxygxgy, wxygygy, wyygxgy, wyygygy, wy_gxgy, wy_gygy, wx_gxgx, wx_gxgy, wy_gxgx,
+                wy_gxgy, w__gxgx, w__gxgy, wx_gxgy, wx_gygy, wy_gxgy, wy_gygy, w__gxgy, w__gygy};
+            float a[FULL_MAP_ORDER] = {wrxgx, wrxgy, wrygx, wrygy, wr_gx, wr_gy};
+            float z[FULL_MAP_ORDER];
+            if (!ColPivHouseholderQRSolve<FULL_MAP_ORDER>(t, a, z)) { refine_mapping_status = false; break; }
+            map_ = {map_.x + z[0], map_.y + z[1], map_.z + z[2], map_.w + z[3]};
+            xy_.x += z[4];
+            xy_.y += z[5];
+          } else {
+            float t[PARTIAL_MAP_ORDER * PARTIAL_MAP_ORDER] = {w__gxgx, w__gxgy, w__gxgy, w__gygy};
+            float a[PARTIAL_MAP_ORDER] = {wr_gx, wr_gy};
+            float z[PARTIAL_MAP_ORDER];
+            if (!ColPivHouseholderQRSolve<PARTIAL_MAP_ORDER>(t, a, z)) { refine_mapping_status = false; break; }
+            xy_.x += z[0];
+            xy_.y += z[1];
+          }
+        }
+
+        if (refine_mapping_status && !isPointInImage(xy_, level_size)) refine_mapping_status = false;
+        if (refine_mapping_status) {
+          map = map_;
+          xy = xy_;
+        }
+      }
+
+      if (!refine_mapping_status) {
+        if (level > 0) {
+          xy.x = xy.x * 2.f - 0.5f;
+          xy.y = xy.y * 2.f - 0.5f;
+          continue;
+        }
+        failed = true;
+        break;
+      }
+
+      // Final patch at the refined position.
+      float cur[ST_WARP_PIX];
+      bool lane_good = true;
+      if (is_identity(map)) {
+        const float xmin = xy.x - PATCH_HALF + 0.5f;
+        const float xmax = xmin + PATCH_DIM;
+        const float ymin = xy.y - PATCH_HALF + 0.5f;
+        const float ymax = ymin + PATCH_DIM;
+        lane_good = !(xmin < 0 || xmax >= level_size.width || ymin < 0 || ymax >= level_size.height);
+#pragma unroll
+        for (int k = 0; k < ST_WARP_PIX; ++k)
+          cur[k] = (lane_good && pvalid[k]) ? tex2D<float>(curr_image, xmin + pix_x[k], ymin + pix_y[k]) : 0.f;
+      } else {
+        const float2 xy00 = {xy.x - 0.5f - PATCH_LAST_ID * (map.x + map.y) / 2.f,
+                             xy.y - 0.5f - PATCH_LAST_ID * (map.z + map.w) / 2.f};
+#pragma unroll
+        for (int k = 0; k < ST_WARP_PIX; ++k) {
+          cur[k] = 0.f;
+          if (!pvalid[k]) continue;
+          float _x = xy00.x + map.x * pix_x[k] + map.y * pix_y[k];
+          float _y = xy00.y + map.z * pix_x[k] + map.w * pix_y[k];
+          if (_x < 0 || _x >= level_size.width || _y < 0 || _y >= level_size.height) { lane_good = false; continue; }
+          cur[k] = tex2D<float>(curr_image, _x + 0.5f, _y + 0.5f);
+        }
+      }
+      if (!st_warp_all<LANES>(lane_good)) { failed = true; break; }
+
+      if (level == 0) {
+        const int start = (PATCH_DIM - NCC_DIM) / 2;
+        float c_s = 0.f, p_s = 0.f, c_ss = 0.f, p_ss = 0.f, cp_s = 0.f;
+#pragma unroll
+        for (int k = 0; k < ST_WARP_PIX; ++k) {
+          const int iy = pidx[k] / PATCH_DIM, ix = pidx[k] % PATCH_DIM;
+          if (!pvalid[k] || iy < start || iy >= start + NCC_DIM || ix < start || ix >= start + NCC_DIM) continue;
+          c_s += cur[k]; p_s += prev[k];
+          c_ss += cur[k] * cur[k]; p_ss += prev[k] * prev[k]; cp_s += cur[k] * prev[k];
+        }
+        const float curr_sum = st_warp_sum<LANES>(c_s), prev_sum = st_warp_sum<LANES>(p_s);
+        const float cur_sum_squared = st_warp_sum<LANES>(c_ss), prev_sum_squared = st_warp_sum<LANES>(p_ss);
+        const float curr_prev_sum = st_warp_sum<LANES>(cp_s);
+        const float size = NCC_DIM * NCC_DIM;
+        const float curr_mean = curr_sum / size;
+        const float prev_mean = prev_sum / size;
+        const float curr_var = cur_sum_squared / size - curr_mean * curr_mean;
+        const float prev_var = prev_sum_squared / size - prev_mean * prev_mean;
+        const float cov = curr_prev_sum / size - curr_mean * prev_mean;
+        const float d1d2 = curr_var * prev_var;
+        const float ncc_value = d1d2 < kFloatEpsilon ? 0 : cov / sqrt(d1d2);
+        if (ncc_value <= ncc_threshold || !isConverged) { failed = true; break; }
+        ncc_out = ncc_value;
+        write_ncc = true;
+      }
+
+      if (level > 0) {
+        xy.x = xy.x * 2.f - 0.5f;
+        xy.y = xy.y * 2.f - 0.5f;
+      }
+    }
+    if (failed) break;
+    xy_out = xy;
+    write_track = true;
+    status = isPointInImage(xy, currentImagePyramid.level_sizes[0]);
+  } while (false);
+
+  if (lane == 0) {
+    if (write_info) {
+      td.info[0] = 1.f / 9.f;
+      td.info[1] = 0.f;
+      td.info[2] = 0.f;
+      td.info[3] = 1.f / 9.f;
+    }
+    if (write_ncc) td.ncc = ncc_out;
+    if (write_track) td.track = xy_out;
+    td.track_status = status;
+  }
+}
+
+// CUVSLAM_ST_TRACK_WARP (Skygauge experiment): unset/0 = original kernel; 1 = warp-per-track kernel; check = run both on
+// identical copies of the inputs, keep the original's results, log agreement and timings to stderr every 25 calls.
+static int st_warp_mode() {
+  static const int mode = [] {
+    const char* v = std::getenv("CUVSLAM_ST_TRACK_WARP");
+    if (!v) return 0;
+    if (!std::strcmp(v, "1")) return 1;
+    if (!std::strcmp(v, "check")) return 2;
+    return 0;
+  }();
+  return mode;
+}
+
+static void launch_st_original(Pyramid gx, Pyramid gy, Pyramid img, PointCacheDataT* cache, TrackData* td, int n,
+                               unsigned ns, unsigned nf, cudaStream_t stream) {
+  const size_t threads = WARP_SIZE;
+  const size_t blocks = (n + WARP_SIZE - 1) / WARP_SIZE;
+  st_track_with_cache_kernel<<<blocks, threads, 0, stream>>>(gx, gy, img, cache, td, n, ns, nf);
+}
+
+static void launch_st_warp(Pyramid gx, Pyramid gy, Pyramid img, PointCacheDataT* cache, TrackData* td, int n,
+                           unsigned ns, unsigned nf, cudaStream_t stream) {
+  const dim3 threads(WARP_SIZE, ST_WARP_TRACKS_PER_BLOCK);
+  const dim3 blocks((n + ST_WARP_TRACKS_PER_BLOCK - 1) / ST_WARP_TRACKS_PER_BLOCK);
+  st_track_with_cache_warp_kernel<WARP_SIZE><<<blocks, threads, 0, stream>>>(gx, gy, img, cache, td, n, ns, nf);
+}
+
+static void launch_st_serial_ref(Pyramid gx, Pyramid gy, Pyramid img, PointCacheDataT* cache, TrackData* td, int n,
+                                 unsigned ns, unsigned nf, cudaStream_t stream) {
+  const dim3 threads(1, ST_WARP_TRACKS_PER_BLOCK);
+  const dim3 blocks((n + ST_WARP_TRACKS_PER_BLOCK - 1) / ST_WARP_TRACKS_PER_BLOCK);
+  st_track_with_cache_warp_kernel<1><<<blocks, threads, 0, stream>>>(gx, gy, img, cache, td, n, ns, nf);
+}
+
 cudaError_t st_track_with_cache(Pyramid currentGradXPyramid, Pyramid currentGradYPyramid, Pyramid currentImagePyramid,
                                 PointCacheDataT* cache_data, TrackData* track_data, int num_tracks,
                                 unsigned n_shift_only_iterations, unsigned n_full_mapping_iterations,
                                 cudaStream_t stream) {
-  size_t threads = WARP_SIZE;
-  size_t blocks = (num_tracks + WARP_SIZE - 1) / WARP_SIZE;
-
-  st_track_with_cache_kernel<<<blocks, threads, 0, stream>>>(currentGradXPyramid, currentGradYPyramid,
-                                                             currentImagePyramid, cache_data, track_data, num_tracks,
-                                                             n_shift_only_iterations, n_full_mapping_iterations);
+  const int mode = st_warp_mode();
+  if (num_tracks <= 0) return cudaSuccess;
+  if (mode == 0) {
+    launch_st_original(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, track_data, num_tracks,
+                       n_shift_only_iterations, n_full_mapping_iterations, stream);
+    return cudaGetLastError();
+  }
+  if (mode == 1) {
+    launch_st_warp(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, track_data, num_tracks,
+                   n_shift_only_iterations, n_full_mapping_iterations, stream);
+    return cudaGetLastError();
+  }
+  // check: original, warp (32 lanes) and serial reference (1 lane, original summation order) on identical inputs;
+  // the original's results are kept.
+  struct Stats {
+    uint64_t agree = 0, both = 0, over = 0;
+    double max_track = 0, max_ncc = 0, ms = 0;
+  };
+  static uint64_t calls = 0, tracks = 0;
+  static double ms_orig = 0;
+  static Stats warp, serial;
+  const size_t bytes = sizeof(TrackData) * size_t(num_tracks);
+  TrackData *copy_w = nullptr, *copy_s = nullptr;
+  cudaMallocAsync(&copy_w, bytes, stream);
+  cudaMallocAsync(&copy_s, bytes, stream);
+  cudaMemcpyAsync(copy_w, track_data, bytes, cudaMemcpyDeviceToDevice, stream);
+  cudaMemcpyAsync(copy_s, track_data, bytes, cudaMemcpyDeviceToDevice, stream);
+  cudaEvent_t e0, e1, e2, e3;
+  cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventCreate(&e3);
+  cudaEventRecord(e0, stream);
+  launch_st_original(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, track_data, num_tracks,
+                     n_shift_only_iterations, n_full_mapping_iterations, stream);
+  cudaEventRecord(e1, stream);
+  launch_st_warp(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, copy_w, num_tracks,
+                 n_shift_only_iterations, n_full_mapping_iterations, stream);
+  cudaEventRecord(e2, stream);
+  launch_st_serial_ref(currentGradXPyramid, currentGradYPyramid, currentImagePyramid, cache_data, copy_s, num_tracks,
+                       n_shift_only_iterations, n_full_mapping_iterations, stream);
+  cudaEventRecord(e3, stream);
+  TrackData* h_o = new TrackData[num_tracks];
+  TrackData* h_w = new TrackData[num_tracks];
+  TrackData* h_s = new TrackData[num_tracks];
+  cudaMemcpyAsync(h_o, track_data, bytes, cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(h_w, copy_w, bytes, cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(h_s, copy_s, bytes, cudaMemcpyDeviceToHost, stream);
+  cudaFreeAsync(copy_w, stream);
+  cudaFreeAsync(copy_s, stream);
+  cudaStreamSynchronize(stream);
+  float t1 = 0, t2 = 0, t3 = 0;
+  cudaEventElapsedTime(&t1, e0, e1);
+  cudaEventElapsedTime(&t2, e1, e2);
+  cudaEventElapsedTime(&t3, e2, e3);
+  cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
+  ++calls; tracks += num_tracks; ms_orig += t1; warp.ms += t2; serial.ms += t3;
+  auto compare = [&](const TrackData* h, Stats& st) {
+    for (int i = 0; i < num_tracks; ++i) {
+      if (h_o[i].track_status == h[i].track_status) ++st.agree;
+      if (h_o[i].track_status && h[i].track_status) {
+        ++st.both;
+        const double dx = h_o[i].track.x - h[i].track.x, dy = h_o[i].track.y - h[i].track.y;
+        const double d = std::sqrt(dx * dx + dy * dy);
+        if (d > st.max_track) st.max_track = d;
+        if (d > 0.05) ++st.over;
+        const double dn = std::fabs(h_o[i].ncc - h[i].ncc);
+        if (dn > st.max_ncc) st.max_ncc = dn;
+      }
+    }
+  };
+  compare(h_w, warp);
+  compare(h_s, serial);
+  delete[] h_o;
+  delete[] h_w;
+  delete[] h_s;
+  if (calls % 25 == 1) {
+    auto line = [&](const char* name, const Stats& st) {
+      std::fprintf(stderr,
+                   "[cuvslam st_track check] %s calls %llu tracks %llu status_agree %.4f both_ok %llu "
+                   "max_track_diff_px %.5f track_diff>0.05px %llu max_ncc_diff %.6f mean_ms orig %.3f variant %.3f\n",
+                   name, (unsigned long long)calls, (unsigned long long)tracks,
+                   tracks ? double(st.agree) / tracks : 1.0, (unsigned long long)st.both, st.max_track,
+                   (unsigned long long)st.over, st.max_ncc, ms_orig / calls, st.ms / calls);
+    };
+    line("warp32", warp);
+    line("serial1", serial);
+  }
   return cudaGetLastError();
 }
 
